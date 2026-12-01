@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure static 500/150 ms realtime debounce on one disposable CI controller.
+"""Measure realtime preview latency or compare worker/CLI builds on one CI runner.
 
 Requires a pre-pulled, digest-pinned application image containing the server under
 measurement, a host CLI, Docker, Git and pdftotext. Never pulls or publishes images.
@@ -8,6 +8,8 @@ measurement, a host CLI, Docker, Git and pdftotext. Never pulls or publishes ima
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
@@ -17,12 +19,16 @@ import random
 import re
 import secrets
 import signal
+import socket
 import statistics
 import struct
 import subprocess
 import tempfile
+import threading
 import time
+import types
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 
@@ -39,6 +45,128 @@ SERVER_STAGES = (
     "execute_overhead_ms", "result_archive_ms", "completion_persist_ms",
     "cache_publish_ms", "worker_total_ms",
 )
+ISOLATED_STAGES = (
+    "input_archive_ns", "docker_run_ns", "response_extract_ns", "result_decode_ns",
+    "checkpoint_validate_ns", "cleanup_ns", "total_ns",
+)
+
+
+def http_route(path):
+    path = urllib.parse.urlsplit(path).path
+    path = re.sub(r"(/v1/(?:sessions|jobs|uploads))/[^/]+", r"\1/:id", path) if path != "/v1/uploads/plans" else path
+    if "/blobs/" in path:
+        path = path.split("/blobs/", 1)[0] + "/blobs/:digest"
+    return path
+
+
+class DiagnosticProxy:
+    """Count only CLI traffic; delay each upstream response before sending headers."""
+
+    def __init__(self, upstream, delay_ms=0):
+        self.upstream = urllib.parse.urlsplit(upstream)
+        self.delay_ms = delay_ms
+        self.events = []
+        self.errors = []
+        self.lock = threading.Lock()
+        self.drained = threading.Condition(self.lock)
+        self.stopping = False
+        self.connections = set()
+        proxy = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def forward(self):
+                connection = http.client.HTTPConnection(proxy.upstream.hostname, proxy.upstream.port, timeout=65)
+                event = {"method": self.command, "route": http_route(self.path), **timestamp()}
+                with proxy.lock:
+                    proxy.events.append(event)
+                    proxy.connections.add(connection)
+                try:
+                    headers = {key: value for key, value in self.headers.items()
+                               if key.lower() not in ("host", "connection", "transfer-encoding")}
+                    body = self.read_body()
+                    if body is not None:
+                        headers["Content-Length"] = str(len(body))
+                    connection.request(self.command, self.path, body=body, headers=headers)
+                    response = connection.getresponse()
+                    if proxy.delay_ms:
+                        time.sleep(proxy.delay_ms / 1000)
+                    event.update(status=response.status, response_headers=timestamp())
+                    self.send_response_only(response.status)
+                    for key, value in response.getheaders():
+                        if key.lower() not in ("connection", "transfer-encoding"):
+                            self.send_header(key, value)
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    while True:
+                        chunk = response.read1(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    event["client_closed"] = True
+                except Exception as error:
+                    with proxy.lock:
+                        if proxy.stopping:
+                            event["proxy_closed"] = True
+                        else:
+                            event["error"] = type(error).__name__
+                            proxy.errors.append(f"{self.command} {event['route']}: {type(error).__name__}")
+                    self.close_connection = True
+                finally:
+                    event["ended"] = timestamp()
+                    connection.close()
+                    with proxy.lock:
+                        proxy.connections.discard(connection)
+                        proxy.drained.notify_all()
+
+            def read_body(self):
+                if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+                    parts = []
+                    while True:
+                        size = int(self.rfile.readline().split(b";", 1)[0], 16)
+                        if not size:
+                            while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+                                pass
+                            return b"".join(parts)
+                        parts.append(self.rfile.read(size))
+                        if self.rfile.read(2) != b"\r\n":
+                            raise ValueError("invalid chunk framing")
+                length = self.headers.get("Content-Length")
+                return self.rfile.read(int(length)) if length is not None else None
+
+            do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = forward
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def close(self):
+        with self.lock:
+            self.stopping = True
+        self.server.shutdown()
+        self.server.server_close()
+        with self.lock:
+            connections = list(self.connections)
+        for connection in connections:
+            if connection.sock is not None:
+                try:
+                    connection.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            connection.close()
+        self.thread.join(timeout=5)
+        with self.drained:
+            if not self.drained.wait_for(lambda: not self.connections, timeout=5):
+                self.errors.append("proxy handlers did not stop")
 
 
 def utc_now():
@@ -258,7 +386,7 @@ def collect_case(args, case, base, token, asset, checkpoint):
             for name, content in extra.items():
                 (project / name).write_bytes(content)
             (project / ".latexmk.json").write_text(json.dumps({
-                "server": base, "token": {"env": "LATEXMK_DIAGNOSTIC_TOKEN"}, "engine": "xelatex",
+                "server": getattr(args, "cli_base", base), "token": {"env": "LATEXMK_DIAGNOSTIC_TOKEN"}, "engine": "xelatex",
             }), encoding="utf-8")
             entry, staged = project / "main.tex", root / "next-save"
             sequence = 0
@@ -365,6 +493,10 @@ def enrich_samples(cases, server_events, *, server_logs_complete):
               if event.get("msg") == "compile job stages" and event.get("job_id")}
     started = {event["job_id"] for event in server_events
                if event.get("msg") == "compile job started" and event.get("job_id")}
+    isolated = {}
+    for event in server_events:
+        if event.get("msg") == "isolated compile stages" and event.get("job_id"):
+            isolated.setdefault(event["job_id"], []).append(event)
     errors = []
     for case in cases:
         events = [event for event in case.get("cli_events", []) if event.get("session_id") == case.get("session_id")]
@@ -427,24 +559,48 @@ def enrich_samples(cases, server_events, *, server_logs_complete):
                 if final_submit is not None and final_submit["time_ns"] >= sample["saves"][-1]["time_ns"]:
                     client["last_save_to_submit_start"] = (final_submit["time_ns"] - sample["saves"][-1]["time_ns"]) / 1e6
                 sample.update({"client_ms": client, "server_ms": server})
+                sample["isolated_attempts"] = isolated.get(job["id"], [])
+                for key in ISOLATED_STAGES:
+                    values = [attempt[key] for attempt in sample["isolated_attempts"] if key in attempt]
+                    if values:
+                        server["isolated_" + key.removesuffix("_ns") + "_ms"] = sum(values) / 1e6
             except (KeyError, ValueError, TypeError) as error:
                 sample["analysis_error"] = str(error)
                 errors.append(f"{case['case']}: {error}")
     return errors
 
 
+def enrich_http(cases, events):
+    for case in cases:
+        for sample in case["samples"]:
+            if not sample["saves"]:
+                continue
+            begin = sample["saves"][0]["monotonic_ns"]
+            end = sample.get("published", sample.get("ended", case.get("ended", {}))).get("monotonic_ns")
+            if end is None:
+                continue
+            requests = [event for event in events if begin <= event["monotonic_ns"] <= end]
+            counts = {}
+            for event in requests:
+                route = event["method"] + " " + event["route"]
+                counts[route] = counts.get(route, 0) + 1
+            sample["http_counts"] = counts
+            sample["http_count"] = len(requests)
+
+
 def summarize(cases):
     groups = {}
     for case in cases:
         for sample in case["samples"]:
-            key = (case["fixture"], case["debounce_ms"], case["mode"], sample["workload"])
+            key = (case.get("variant", "measured"), case.get("response_delay_ms", 0),
+                   case["fixture"], case["debounce_ms"], case["mode"], sample["workload"])
             groups.setdefault(key, []).append(sample)
     summaries = []
-    for (fixture, debounce, mode, workload), observed in sorted(groups.items()):
+    for (variant, delay, fixture, debounce, mode, workload), observed in sorted(groups.items()):
         samples = [sample for sample in observed if sample["status"] == "succeeded"]
         analyzed = [sample for sample in samples if "analysis_error" not in sample and "client_ms" in sample]
         counted = [sample for sample in observed if sample.get("counts_status") == "complete"]
-        row = {"fixture": fixture, "debounce_ms": debounce, "mode": mode, "workload": workload,
+        row = {"variant": variant, "response_delay_ms": delay, "fixture": fixture, "debounce_ms": debounce, "mode": mode, "workload": workload,
                "n": len(samples), "failed_samples": len(observed) - len(samples), "analyzed_samples": len(analyzed), "counted_samples": len(counted),
                "last_save_to_preview_ms": percentile_summary([sample["last_save_to_preview_ms"] for sample in samples]),
                "first_save_to_preview_ms": percentile_summary([sample["first_save_to_preview_ms"] for sample in samples]),
@@ -455,6 +611,13 @@ def summarize(cases):
         for side in ("client_ms", "server_ms"):
             names = sorted({name for sample in analyzed for name in sample[side]})
             row[side] = {name: percentile_summary([sample[side][name] for sample in analyzed if name in sample[side]]) for name in names}
+        http_samples = [sample for sample in samples if "http_count" in sample]
+        row["http_requests"] = percentile_summary([sample["http_count"] for sample in http_samples])
+        routes = sorted({route for sample in http_samples for route in sample["http_counts"]})
+        row["http_by_route"] = {route: percentile_summary([sample["http_counts"].get(route, 0) for sample in http_samples]) for route in routes}
+        attempts = [attempt for sample in analyzed for attempt in sample.get("isolated_attempts", [])]
+        row["isolated_attempts_total"] = len(attempts)
+        row["isolated_cleanup_attempts_total"] = sum(attempt.get("cleanup_attempted") is True for attempt in attempts)
         summaries.append(row)
     return summaries
 
@@ -472,22 +635,28 @@ def markdown(raw):
     lines = ["# Realtime diagnostics", "", f"Status: **{raw['status']}**. Commit `{metadata.get('commit', 'unknown')}`.",
              f"Base image: `{metadata.get('base_image', 'unknown')}`.", f"Measured controller and worker: `{metadata['image']}`.",
              f"Runner: `{metadata['host']['system']} {metadata['host']['machine']}`, `{metadata['runner'].get('RUNNER_NAME', 'local')}`.", "",
-             "Static 500/150 ms debounce; watch interval is unchanged. Conditions and single/burst workload order reverse",
+             ("Static 150 ms debounce." if metadata.get("focused") else "Static 500/150 ms debounce.")
+             + " Conditions and single/burst workload order reverse",
              "across two blocks, each with new sessions and an untimed warm-up. Bursts use three atomic saves 230 ms apart.",
              "Save → preview ends at the first matching current.json (5 ms polling); PDF hash/text checks follow timing.",
              "P50 is the median; p95 uses nearest rank. Durations are milliseconds. Submits are admitted revisions;",
              "executions count jobs that actually started, excluding cancelled pending revisions. Attempts include no-op capture attempts.",
              "Counts include failed samples with complete admission logs; latency n and stage analysis only include successful previews.", "",
-             "| Fixture | Saves | Debounce | Mode | n | Failed | Counted | Analyzed | Last p50 | Last p95 | First p50 | First p95 | Submits | Executions | Attempts | Reused |",
-             "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+             "| Variant | Header delay | Fixture | Saves | Debounce | Mode | n | Failed | Counted | Analyzed | Last p50 | Last p95 | First p50 | First p95 | Submits | Executions | Attempts | Reused |",
+             "| --- | ---: | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    if "comparison" in raw:
+        comparison = raw["comparison"]
+        lines[2:2] = [f"Baseline `{comparison['baseline_commit']}` uses `{comparison['baseline_image']}`.",
+                      f"Candidate `{comparison['candidate_commit']}` uses `{comparison['candidate_image']}`.",
+                      "Baseline/candidate and response-delay order reverse across two global blocks on the same runner.", ""]
     for row in raw.get("summaries", []):
         last, first = row["last_save_to_preview_ms"], row["first_save_to_preview_ms"]
-        lines.append(f"| {row['fixture']} | {row['workload']} | {row['debounce_ms']} | {row['mode']} | {row['n']} | {row['failed_samples']} | {row['counted_samples']} | {row['analyzed_samples']} | "
+        lines.append(f"| {row['variant']} | {row['response_delay_ms']} | {row['fixture']} | {row['workload']} | {row['debounce_ms']} | {row['mode']} | {row['n']} | {row['failed_samples']} | {row['counted_samples']} | {row['analyzed_samples']} | "
                      f"{metric(last)} | {metric(last, 'p95')} | {metric(first)} | {metric(first, 'p95')} | "
                      f"{display_count(row['submit_count_total'])} | {display_count(row['execution_count_total'])} | {display_count(row['submit_attempt_count_total'])} | {row['workspace_reuse_total']} |")
     lines += ["", "Stage durations (p50 / p95); raw.json gives each stage's sample count.", "",
-              "| Fixture | Saves | Debounce | Mode | Capture | Upload | Commit | Queue | Execute | Runner | Overhead | Archive | Cache publish | Download/publish |",
-              "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+              "| Variant | Header delay | Fixture | Saves | Debounce | Mode | Capture | Upload | Commit | Queue | Execute | Runner | Overhead | Archive | Cache publish | Download/publish |",
+              "| --- | ---: | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     selected = [("client_ms", name) for name in ("capture", "upload", "commit")]
     selected += [("server_ms", name) for name in ("queue_wait_ms", "execution_ms", "compile_runner_ms",
                                                   "execute_overhead_ms", "result_archive_ms", "cache_publish_ms")]
@@ -495,7 +664,30 @@ def markdown(raw):
     for row in raw.get("summaries", []):
         values = [row[side].get(name) for side, name in selected]
         rendered = [metric(value) + " / " + metric(value, "p95") for value in values]
-        lines.append(f"| {row['fixture']} | {row['workload']} | {row['debounce_ms']} | {row['mode']} | " + " | ".join(rendered) + " |")
+        lines.append(f"| {row['variant']} | {row['response_delay_ms']} | {row['fixture']} | {row['workload']} | {row['debounce_ms']} | {row['mode']} | " + " | ".join(rendered) + " |")
+    rows = [row for row in raw.get("summaries", []) if row.get("http_requests")]
+    if rows:
+        lines += ["", "CLI HTTP requests between the first save and final publication, p50 / p95 per sample.",
+                  "Only the CLI uses the proxy. Management verification uses the direct controller address.",
+                  "The proxy waits 0 or 80 ms before each response's headers. Bodies and SSE events are streamed without bandwidth limiting.",
+                  "Both arms use the same proxy, which closes each ordinary HTTP connection after its response.",
+                  "This models a fixed response-header delay and does not reproduce packet-level WAN RTT.", "",
+                  "| Variant | Header delay | Fixture | Saves | Mode | Total | GET session | GET job | GET result | PUT blob | POST revision |",
+                  "| --- | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        routes = ("GET /v1/sessions/:id", "GET /v1/jobs/:id", "GET /v1/jobs/:id/result",
+                  "PUT /v1/uploads/:id/blobs/:digest", "POST /v1/sessions/:id/revisions")
+        for row in rows:
+            values = [row["http_requests"]] + [row["http_by_route"].get(route, {"p50": 0, "p95": 0}) for route in routes]
+            lines.append(f"| {row['variant']} | {row['response_delay_ms']} | {row['fixture']} | {row['workload']} | {row['mode']} | "
+                         + " | ".join(metric(value) + " / " + metric(value, "p95") for value in values) + " |")
+        lines += ["", "Isolated worker phases for all attempts of the final published job, p50 / p95 milliseconds.", "",
+                  "| Variant | Header delay | Fixture | Saves | Mode | Input archive | Docker run | Response extract | Result decode | Checkpoint validate | Cleanup | Total | Cleanup attempts |",
+                  "| --- | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for row in rows:
+            values = [row["server_ms"].get("isolated_" + key.removesuffix("_ns") + "_ms") for key in ISOLATED_STAGES]
+            lines.append(f"| {row['variant']} | {row['response_delay_ms']} | {row['fixture']} | {row['workload']} | {row['mode']} | "
+                         + " | ".join(metric(value) + " / " + metric(value, "p95") for value in values)
+                         + f" | {row['isolated_cleanup_attempts_total']} |")
     lines += ["", "All raw CLI/server events, intermediate execution timings and failed samples are in raw.json; samples.jsonl journals saves without rewriting raw.json in the measured window.",
               "Compile runner (including artifact collection) and execution overhead subdivide server execution and must not be added to it.",
               "Server execution can include a failed warm attempt and a cold retry; these timings do not isolate pure TeX or container startup."]
@@ -505,7 +697,7 @@ def markdown(raw):
 
 
 def metadata(args):
-    commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False, timeout=10)
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=getattr(args, "source_checkout", None), capture_output=True, text=True, check=False, timeout=10)
     checkout = commit.stdout.strip() or os.getenv("GITHUB_SHA", "unknown")
     version = subprocess.run([str(args.cli), "--version"], capture_output=True, text=True, check=False, timeout=10)
     if version.returncode:
@@ -523,6 +715,7 @@ def metadata(args):
             "runner": {key: os.environ[key] for key in ("RUNNER_NAME", "RUNNER_OS", "RUNNER_ARCH", "RUNNER_ENVIRONMENT", "ImageOS", "ImageVersion",
                                                          "GITHUB_REPOSITORY", "GITHUB_WORKFLOW", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "GITHUB_REF") if key in os.environ},
             "samples_per_condition_workload": args.samples, "poll_ms": POLL_SECONDS * 1000,
+            "focused": getattr(args, "focused", False), "response_delay_ms": getattr(args, "response_delay_ms", 0),
             "burst_save_count": 3, "burst_spacing_ms": BURST_SECONDS * 1000}
 
 
@@ -540,6 +733,7 @@ def run_benchmark(args):
     checkpoint()
     token = secrets.token_hex(32)
     controller_requested = False
+    proxy = None
     try:
         raw["metadata"].update(metadata(args))
         image = json.loads(docker("image", "inspect", args.image))[0]
@@ -567,14 +761,20 @@ def run_benchmark(args):
         raw["metadata"]["server"] = wait_ready(base, token)
         if expected and raw["metadata"]["server"].get("commit") != expected:
             raise RuntimeError("controller commit differs from --expected-commit")
+        if getattr(args, "focused", False):
+            proxy = DiagnosticProxy(base, getattr(args, "response_delay_ms", 0))
+            args.cli_base = proxy.base
         checkpoint()
         asset = png_asset()
+        policies = ((150, "fresh"), (150, "reuse")) if getattr(args, "focused", False) else (
+            (500, "fresh"), (150, "reuse"), (150, "fresh"), (500, "reuse"))
         matrix = [(fixture, debounce, mode) for fixture in ("tiny", "graphic-bib")
-                  for debounce, mode in ((500, "fresh"), (150, "reuse"), (150, "fresh"), (500, "reuse"))]
+                  for debounce, mode in policies]
         for block, count in enumerate(((args.samples + 1) // 2, args.samples // 2), start=1):
             for fixture, debounce, mode in (matrix if block == 1 else reversed(matrix)):
                 index = len(raw["cases"]) + 1
                 case = {"case": f"{fixture}-{debounce}-{mode}", "fixture": fixture, "debounce_ms": debounce,
+                        "variant": getattr(args, "variant", "measured"), "response_delay_ms": getattr(args, "response_delay_ms", 0),
                         "mode": mode, "block": block, "sample_count": count, "run_index": index,
                         "project_id": f"diagnostics-{index}-{secrets.token_hex(4)}", "log": f"case-{index:02d}.log",
                         "status": "running", "samples": []}
@@ -584,6 +784,11 @@ def run_benchmark(args):
     except BaseException as error:
         raw["errors"].append(str(error) or type(error).__name__)
     finally:
+        if proxy is not None:
+            proxy.close()
+            raw["http_events"] = proxy.events
+            raw["errors"].extend("HTTP proxy: " + error for error in proxy.errors)
+            enrich_http(raw["cases"], proxy.events)
         if controller_requested:
             controller_stopped = False
             # Terminal jobs are visible before cache publication and stage logging finish.
@@ -634,16 +839,17 @@ def require_complete_report(raw, samples, commit):
     if raw.get("server_logs_complete") is not True:
         raise ValueError("benchmark server log is incomplete")
     cases = raw.get("cases", [])
+    condition_count = 8 if raw["metadata"].get("focused") else 16
     measured = [sample for case in cases for sample in case.get("samples", [])]
-    if len(cases) != 16 or len(measured) != 16 * samples:
-        raise ValueError("benchmark did not collect the complete 16-condition/workload sample matrix")
+    if len(cases) != condition_count or len(measured) != condition_count * samples:
+        raise ValueError(f"benchmark did not collect the complete {condition_count}-condition/workload sample matrix")
     if any(case.get("status") != "succeeded" for case in cases):
         raise ValueError("benchmark has an unfinished case")
     if any(sample.get("status") != "succeeded" or sample.get("counts_status") != "complete"
            or sample.get("analysis_error") for sample in measured):
         raise ValueError("benchmark contains failed or incompletely counted samples")
     rows = raw.get("summaries", [])
-    if len(rows) != 16 or any(row.get("n") != samples or row.get("counted_samples") != samples
+    if len(rows) != condition_count or any(row.get("n") != samples or row.get("counted_samples") != samples
                               or row.get("analyzed_samples") != samples for row in rows):
         raise ValueError("benchmark summary is incomplete")
     metadata = raw["metadata"]
@@ -651,6 +857,85 @@ def require_complete_report(raw, samples, commit):
                  metadata["image_details"]["labels"]["org.opencontainers.image.revision"])
     if any(revision != commit for revision in revisions):
         raise ValueError("benchmark provenance does not match the workflow commit")
+    if raw["metadata"].get("focused"):
+        if any(row.get("http_requests", {}).get("n") != samples for row in rows):
+            raise ValueError("benchmark HTTP request counts are incomplete")
+        if any(type(sample.get("http_count")) is not int or sample["http_count"] < 1
+               or sum(sample.get("http_counts", {}).values()) != sample["http_count"] for sample in measured):
+            raise ValueError("benchmark samples lack complete HTTP request counts")
+
+
+def require_complete_comparison(raw, samples, baseline_commit, candidate_commit):
+    if raw.get("status") != "succeeded" or raw.get("errors") or len(raw.get("runs", [])) != 8:
+        raise ValueError("comparison did not complete all baseline/candidate and response-delay blocks")
+    block_counts = ((samples + 1) // 2, samples // 2)
+    expected_conditions = {(block, variant, delay) for block in (1, 2)
+                           for variant in ("baseline", "candidate") for delay in (0, 80)}
+    if {(run["block"], run["variant"], run["response_delay_ms"]) for run in raw["runs"]} != expected_conditions:
+        raise ValueError("comparison blocks do not cover every variant and delay")
+    for run in raw["runs"]:
+        commit = baseline_commit if run["variant"] == "baseline" else candidate_commit
+        report = run["report"]
+        require_complete_report(report, block_counts[run["block"] - 1], commit)
+        expected_image = raw["comparison"][run["variant"] + "_image"]
+        if report["metadata"]["image"] != expected_image or report["metadata"]["base_image"] != raw["metadata"]["base_image"]:
+            raise ValueError("comparison image provenance differs from its declared origin")
+        for case in report["cases"]:
+            for sample in case["samples"]:
+                attempts = sample.get("isolated_attempts", [])
+                if not attempts or any(any(type(attempt.get(key)) not in (int, float) or not math.isfinite(attempt[key]) or attempt[key] < 0
+                                           for key in ISOLATED_STAGES)
+                                       or type(attempt.get("cleanup_attempted")) is not bool
+                                       or type(attempt.get("docker_succeeded")) is not bool for attempt in attempts):
+                    raise ValueError("isolated worker attempt measurements are incomplete")
+        if any(any(row["server_ms"].get("isolated_" + key.removesuffix("_ns") + "_ms", {}).get("n") != block_counts[run["block"] - 1]
+                   for key in ISOLATED_STAGES) for row in report["summaries"]):
+            raise ValueError("isolated worker phase measurements are incomplete")
+    if len(raw.get("summaries", [])) != 32 or any(row["n"] != samples for row in raw["summaries"]):
+        raise ValueError("comparison sample matrix is incomplete")
+
+
+def run_comparison(args):
+    prepare_output(args.output)
+    raw = {"schemaVersion": 1, "status": "running", "started_at": utc_now(), "errors": [], "runs": [],
+           "metadata": {"image": args.image, "base_image": args.base_image, "commit": args.expected_commit,
+                        "focused": True, "host": {"system": platform.system(), "machine": platform.machine()}, "runner": {}},
+           "comparison": {"baseline_commit": args.baseline_commit, "candidate_commit": args.expected_commit,
+                          "baseline_image": args.baseline_image, "candidate_image": args.image,
+                          "response_header_delay_ms": [0, 80], "samples": args.samples}}
+    path = args.output / "raw.json"
+    write_json(path, raw)
+    conditions = [("baseline", 0), ("candidate", 0), ("baseline", 80), ("candidate", 80)]
+    try:
+        for block, count in enumerate(((args.samples + 1) // 2, args.samples // 2), start=1):
+            for variant, delay in conditions if block == 1 else reversed(conditions):
+                run_args = types.SimpleNamespace(**vars(args))
+                run_args.output = args.output / f"block-{block}-{variant}-delay-{delay}"
+                run_args.focused, run_args.variant, run_args.response_delay_ms, run_args.samples = True, variant, delay, count
+                if variant == "baseline":
+                    run_args.image, run_args.cli = args.baseline_image, args.baseline_cli
+                    run_args.expected_commit, run_args.source_checkout = args.baseline_commit, args.baseline_checkout
+                result = run_benchmark(run_args)
+                report = json.loads((run_args.output / "raw.json").read_text())
+                raw["metadata"].update(host=report["metadata"]["host"], runner=report["metadata"]["runner"])
+                raw["runs"].append({"variant": variant, "response_delay_ms": delay, "block": block, "report": report})
+                write_json(path, raw)
+                if result:
+                    raise RuntimeError(f"{variant} delay {delay} block {block} failed; inspect its raw report")
+                require_complete_report(report, count, run_args.expected_commit)
+        raw["summaries"] = summarize([case for run in raw["runs"] for case in run["report"]["cases"]])
+        raw["status"] = "succeeded"
+        require_complete_comparison(raw, args.samples, args.baseline_commit, args.expected_commit)
+    except BaseException as error:
+        raw["status"] = "failed"
+        raw["errors"].append(str(error) or type(error).__name__)
+    finally:
+        raw["finished_at"] = utc_now()
+        write_json(path, raw)
+        report = markdown(raw)
+        (args.output / "summary.md").write_text(report, encoding="utf-8")
+        print(report, flush=True)
+    return int(raw["status"] != "succeeded")
 
 
 def pinned_image(value):
@@ -674,15 +959,27 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--samples", type=sample_count, default=10)
     parser.add_argument("--expected-commit", help="Require checkout, CLI, candidate label and controller to match this full commit")
+    parser.add_argument("--source-checkout", type=Path, help="Checkout used to build the measured CLI and server")
+    parser.add_argument("--focused", action="store_true", help="Measure 150 ms debounce with a counting HTTP proxy")
+    parser.add_argument("--response-delay-ms", type=int, choices=(0, 80), default=0)
+    parser.add_argument("--baseline-image", type=pinned_image, help="Enable baseline/candidate comparison with this worker image")
+    parser.add_argument("--baseline-cli", type=Path)
+    parser.add_argument("--baseline-checkout", type=Path)
+    parser.add_argument("--baseline-commit")
     args = parser.parse_args()
     args.cli = args.cli.resolve()
+    if args.baseline_image:
+        if not all((args.baseline_cli, args.baseline_checkout, args.baseline_commit, args.expected_commit)):
+            parser.error("comparison needs --baseline-cli, --baseline-checkout, --baseline-commit and --expected-commit")
+        args.baseline_cli = args.baseline_cli.resolve()
+        args.baseline_checkout = args.baseline_checkout.resolve()
 
     def interrupted(_signal, _frame):
         raise KeyboardInterrupt("benchmark interrupted")
 
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        return run_benchmark(args)
+        return run_comparison(args) if args.baseline_image else run_benchmark(args)
     except (OSError, RuntimeError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
 

@@ -3,6 +3,8 @@
 import argparse
 from contextlib import redirect_stdout
 import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
 import json
@@ -12,6 +14,8 @@ import sys
 from pathlib import Path
 import struct
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -423,11 +427,194 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn('docker rm --force -v "$REGISTRY"', workflow)
         self.assertEqual(workflow.count("docker build --"), 1)
         self.assertIn('--expected-commit "$GITHUB_SHA"', workflow)
-        self.assertIn('org.opencontainers.image.revision=$GITHUB_SHA', workflow)
+        self.assertIn('org.opencontainers.image.revision=$revision', workflow)
+        self.assertIn('revision="$GITHUB_SHA"', workflow)
+        self.assertIn('revision="$BASELINE_COMMIT"', workflow)
+        self.assertIn('--baseline-checkout dist/diagnostic-baseline', workflow)
+        self.assertIn('scripts/realtime-e2e.py --image "$DIAGNOSTIC_IMAGE"', workflow)
         self.assertIn('|| cleanup_status=1', workflow)
         self.assertGreater(workflow.index('exit "$cleanup_status"'), workflow.index('docker rm --force -v "$REGISTRY"'))
         self.assertIn("if: always()", workflow)
         self.assertIn("actions/upload-artifact@", workflow)
+
+
+class HTTPProxyTests(unittest.TestCase):
+    def test_counts_strip_ids_and_queries_and_exclude_management_requests(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                payload = b"complete result"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_PUT(self):
+                payload = self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=upstream.serve_forever, daemon=True)
+        worker.start()
+        base = f"http://127.0.0.1:{upstream.server_port}"
+        proxy = DIAG.DiagnosticProxy(base, 20)
+        try:
+            direct = http.client.HTTPConnection("127.0.0.1", upstream.server_port)
+            direct.request("GET", "/management-only")
+            self.assertEqual(direct.getresponse().read(), b"complete result")
+            direct.close()
+            connection = http.client.HTTPConnection("127.0.0.1", proxy.server.server_port)
+            started = time.monotonic()
+            connection.request("GET", "/v1/jobs/private-id/result?secret=hidden", headers={"Authorization": "Bearer private-token"})
+            self.assertEqual(connection.getresponse().read(), b"complete result")
+            self.assertGreaterEqual(time.monotonic() - started, 0.020)
+            connection.close()
+            connection = http.client.HTTPConnection("127.0.0.1", proxy.server.server_port)
+            connection.request("PUT", "/v1/uploads/anything/blobs/digest", body=iter([b"abc", b"def"]), encode_chunked=True)
+            self.assertEqual(connection.getresponse().read(), b"abcdef")
+            connection.close()
+        finally:
+            proxy.close()
+            upstream.shutdown()
+            upstream.server_close()
+            worker.join(timeout=2)
+        self.assertEqual(proxy.errors, [])
+        self.assertEqual([event["route"] for event in proxy.events], ["/v1/jobs/:id/result", "/v1/uploads/:id/blobs/:digest"])
+        recorded = json.dumps(proxy.events)
+        self.assertNotIn("private", recorded)
+        self.assertNotIn("hidden", recorded)
+        self.assertNotIn("management", recorded)
+        sample = {"saves": [{"monotonic_ns": proxy.events[0]["monotonic_ns"]}],
+                  "published": {"monotonic_ns": proxy.events[-1]["ended"]["monotonic_ns"]}}
+        DIAG.enrich_http([{"samples": [sample]}], proxy.events)
+        self.assertEqual(sample["http_count"], 2)
+        self.assertEqual(sample["http_counts"]["GET /v1/jobs/:id/result"], 1)
+
+    def test_sse_is_streamed_before_eof_and_shutdown_drains_the_handler(self):
+        release = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b"data: first\n\n")
+                self.wfile.flush()
+                release.wait(timeout=5)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        upstream.daemon_threads = True
+        worker = threading.Thread(target=upstream.serve_forever, daemon=True)
+        worker.start()
+        proxy = DIAG.DiagnosticProxy(f"http://127.0.0.1:{upstream.server_port}")
+        connection = http.client.HTTPConnection("127.0.0.1", proxy.server.server_port, timeout=2)
+        try:
+            connection.request("GET", "/v1/sessions/session/events")
+            response = connection.getresponse()
+            self.assertEqual(response.read1(13), b"data: first\n\n")
+            self.assertFalse(release.is_set())
+            proxy.close()
+            self.assertFalse(proxy.connections)
+            self.assertEqual(proxy.errors, [])
+        finally:
+            release.set()
+            connection.close()
+            upstream.shutdown()
+            upstream.server_close()
+            worker.join(timeout=2)
+
+
+class ComparisonTests(unittest.TestCase):
+    def complete_comparison(self):
+        raw = {"status": "succeeded", "errors": [], "metadata": {"base_image": IMAGE},
+               "comparison": {"baseline_image": IMAGE, "candidate_image": IMAGE},
+               "runs": [], "summaries": [{"n": 4} for _ in range(32)]}
+        for block in (1, 2):
+            for variant in ("baseline", "candidate"):
+                for delay in (0, 80):
+                    sample = {"status": "succeeded", "counts_status": "complete", "http_count": 1,
+                              "http_counts": {"GET /v1/jobs/:id/result": 1},
+                              "isolated_attempts": [{"cleanup_attempted": variant == "baseline", "docker_succeeded": True,
+                                                     **{key: 0 for key in DIAG.ISOLATED_STAGES}}]}
+                    row = {"n": 2, "counted_samples": 2, "analyzed_samples": 2, "http_requests": {"n": 2},
+                           "server_ms": {"isolated_" + key.removesuffix("_ns") + "_ms": {"n": 2} for key in DIAG.ISOLATED_STAGES}}
+                    report = {"status": "succeeded", "errors": [], "server_logs_complete": True,
+                              "metadata": {"focused": True, "image": IMAGE, "base_image": IMAGE, "commit": variant,
+                                           "cli": {"commit": variant}, "server": {"commit": variant},
+                                           "image_details": {"labels": {"org.opencontainers.image.revision": variant}}},
+                              "cases": [{"status": "succeeded", "samples": [sample, sample]} for _ in range(8)],
+                              "summaries": [row for _ in range(8)]}
+                    raw["runs"].append({"block": block, "variant": variant, "response_delay_ms": delay, "report": report})
+        return json.loads(json.dumps(raw))
+
+    def test_comparison_requires_http_phase_and_provenance_evidence(self):
+        raw = self.complete_comparison()
+        DIAG.require_complete_comparison(raw, 4, "baseline", "candidate")
+        first = raw["runs"][0]["report"]
+        del first["cases"][0]["samples"][0]["http_count"]
+        with self.assertRaisesRegex(ValueError, "complete HTTP"):
+            DIAG.require_complete_comparison(raw, 4, "baseline", "candidate")
+        raw = self.complete_comparison()
+        del raw["runs"][0]["report"]["cases"][0]["samples"][0]["isolated_attempts"][0]["cleanup_attempted"]
+        with self.assertRaisesRegex(ValueError, "attempt measurements"):
+            DIAG.require_complete_comparison(raw, 4, "baseline", "candidate")
+        raw = self.complete_comparison()
+        raw["runs"][0]["report"]["metadata"]["server"]["commit"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            DIAG.require_complete_comparison(raw, 4, "baseline", "candidate")
+        raw = self.complete_comparison()
+        raw["runs"][0]["response_delay_ms"] = 80
+        with self.assertRaisesRegex(ValueError, "cover every variant"):
+            DIAG.require_complete_comparison(raw, 4, "baseline", "candidate")
+
+    def test_isolated_phase_joins_preserve_zero_cleanup(self):
+        case, server = joined_fixture()
+        attempt = {"msg": "isolated compile stages", "job_id": "job-4", "attempt_id": "job-4",
+                   "cleanup_attempted": False, "docker_succeeded": True,
+                   **{key: 0 if key == "cleanup_ns" else 2_000_000 for key in DIAG.ISOLATED_STAGES}}
+        server.append(attempt)
+        self.assertEqual(DIAG.enrich_samples([case], server, server_logs_complete=True), [])
+        self.assertEqual(case["samples"][0]["isolated_attempts"], [attempt])
+        row, = DIAG.summarize([case])
+        self.assertEqual(row["server_ms"]["isolated_cleanup_ms"], {"n": 1, "p50": 0, "p95": 0})
+
+    def test_comparison_reverses_arms_and_checks_each_checkout_provenance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            args = types.SimpleNamespace(output=output, image=IMAGE, base_image=IMAGE, cli=output / "candidate-cli",
+                                         baseline_image=IMAGE, baseline_cli=output / "baseline-cli",
+                                         baseline_checkout=output / "baseline-checkout", source_checkout=None,
+                                         baseline_commit="baseline", expected_commit="candidate", samples=2)
+            calls = []
+
+            def run(measurement):
+                calls.append((measurement.variant, measurement.response_delay_ms, measurement.samples,
+                              measurement.expected_commit, measurement.source_checkout))
+                measurement.output.mkdir()
+                DIAG.write_json(measurement.output / "raw.json", {
+                    "metadata": {"host": {"system": "fixture", "machine": "test"}, "runner": {}}, "cases": []})
+                return 0
+
+            with patch.object(DIAG, "run_benchmark", side_effect=run), patch.object(DIAG, "require_complete_report") as validate, \
+                    patch.object(DIAG, "require_complete_comparison"), patch.object(DIAG, "summarize", return_value=[]), \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(DIAG.run_comparison(args), 0)
+            first = [(variant, delay) for variant, delay, *_ in calls[:4]]
+            self.assertEqual(first, [("baseline", 0), ("candidate", 0), ("baseline", 80), ("candidate", 80)])
+            self.assertEqual([(variant, delay) for variant, delay, *_ in calls[4:]], list(reversed(first)))
+            self.assertTrue(all(count == 1 for _, _, count, *_ in calls))
+            for variant, _delay, _count, commit, checkout in calls:
+                self.assertEqual(commit, variant)
+                self.assertEqual(checkout, args.baseline_checkout if variant == "baseline" else None)
+            self.assertEqual(validate.call_count, 8)
 
 
 if __name__ == "__main__":
