@@ -172,6 +172,11 @@ func Run(
 	}
 	defer func() { _ = root.Close() }()
 	defer func() {
+		// Attached docker run --rm waits for removal before successful exit.
+		// Ambiguous exits still need force removal to stop any surviving worker.
+		if timings.DockerSucceeded {
+			return
+		}
 		cleanupStarted := time.Now()
 		timings.CleanupAttempted = true
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
