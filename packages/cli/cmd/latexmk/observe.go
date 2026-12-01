@@ -152,8 +152,8 @@ func observeLive(
 	return observation
 }
 
-func observeSession(ctx context.Context, c *client.Client, id string, timing *liveTiming) <-chan struct{} {
-	changed := make(chan struct{}, 1)
+func observeSession(ctx context.Context, c *client.Client, id string, timing *liveTiming) <-chan protocol.SessionEvent {
+	changed := make(chan protocol.SessionEvent, 1)
 	go func() {
 		after := uint64(0)
 		for ctx.Err() == nil {
@@ -168,8 +168,15 @@ func observeSession(ctx context.Context, c *client.Client, id string, timing *li
 					Revision: event.Revision, Trigger: event.Type, OK: true,
 				})
 				select {
-				case changed <- struct{}{}:
+				case changed <- event:
 				default:
+					// Coalescing may discard an intermediate success. A state read
+					// recovers the last success and latest failure together.
+					select {
+					case <-changed:
+					default:
+					}
+					changed <- protocol.SessionEvent{Type: "resync", Sequence: event.Sequence}
 				}
 			})
 			cancel()

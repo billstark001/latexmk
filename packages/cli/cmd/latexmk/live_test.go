@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +25,340 @@ import (
 	"github.com/billstark001/latexmk/packages/cli/internal/client"
 	"github.com/billstark001/latexmk/packages/shared/protocol"
 )
+
+func TestRealtimeRefreshesConflictAndReplaysAmbiguousCommit(t *testing.T) {
+	root := t.TempDir()
+	entry := filepath.Join(root, "main.tex")
+	if err := os.WriteFile(entry, []byte("one"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	observation := liveObservation{changed: make(chan struct{}, 1), reload: make(chan struct{}, 1)}
+	ambiguous := make(chan struct{})
+	var plans []protocol.UploadPlanRequest
+	var commits []protocol.RevisionRequest
+	var mu sync.Mutex
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/uploads/plans":
+			mu.Lock()
+			defer mu.Unlock()
+			var plan protocol.UploadPlanRequest
+			if err := json.NewDecoder(r.Body).Decode(&plan); err != nil {
+				t.Error(err)
+			}
+			plans = append(plans, plan)
+			_ = json.NewEncoder(w).Encode(protocol.UploadPlan{UploadID: fmt.Sprintf("upl_%d", len(plans))})
+		case "/v1/sessions/ses_test":
+			if reads.Add(1) == 1 {
+				_ = json.NewEncoder(w).Encode(protocol.Session{ID: "ses_test", Revision: 1})
+				return
+			}
+			// Resync learns another writer's revision before replaying our receipt.
+			_ = json.NewEncoder(w).Encode(protocol.Session{ID: "ses_test", Revision: 3, LatestJobID: "job_3"})
+			observation.changed <- struct{}{}
+		case "/v1/sessions/ses_test/revisions":
+			mu.Lock()
+			defer mu.Unlock()
+			var commit protocol.RevisionRequest
+			if err := json.NewDecoder(r.Body).Decode(&commit); err != nil {
+				t.Error(err)
+			}
+			commits = append(commits, commit)
+			switch len(commits) {
+			case 1:
+				if err := os.WriteFile(entry, []byte("two"), 0600); err != nil {
+					t.Error(err)
+				}
+				http.Error(w, "stale revision", http.StatusConflict)
+			case 2:
+				close(ambiguous)
+				http.Error(w, "admission response lost", http.StatusServiceUnavailable)
+			case 3:
+				if err := os.WriteFile(entry, []byte("three"), 0600); err != nil {
+					t.Error(err)
+				}
+				_ = json.NewEncoder(w).Encode(protocol.Job{ID: "job_2", SessionID: "ses_test", Revision: 2})
+			case 4:
+				_ = json.NewEncoder(w).Encode(protocol.Job{ID: "job_4", SessionID: "ses_test", Revision: 4})
+				observation.reload <- struct{}{}
+			default:
+				t.Error("unexpected duplicate admission")
+				http.Error(w, "duplicate", http.StatusBadRequest)
+			}
+		case "/v1/sessions/ses_test/events":
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ambiguous:
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"sequence\":1,\"type\":\"resync\"}\n\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		case "/v1/jobs/job_3":
+			_ = json.NewEncoder(
+				w,
+			).Encode(
+				protocol.Job{ID: "job_3", SessionID: "ses_test", Revision: 3, Status: "running"},
+			)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	c, err := client.New(server.URL, "", time.Second, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ProjectRoot, c.ProjectID, c.UploadMode = root, "paper", "all"
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	code, _, stderr := captureCommandOutput(t, func() int {
+		return runLiveSession(ctx, c, protocol.CompileRequest{Entry: "main.tex", Engine: "xelatex"},
+			compileOptions{timeout: time.Second}, protocol.Metadata{}, protocol.Session{ID: "ses_test"}, observation)
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if code != reloadLiveSettings || reads.Load() != 2 || len(plans) != 3 || len(commits) != 4 {
+		t.Fatalf("conflict recovery failed: code=%d reads=%d plans=%d commits=%d log=%s",
+			code, reads.Load(), len(plans), len(commits), stderr)
+	}
+	if commits[0].BaseRevision != 0 || commits[1].BaseRevision != 1 || commits[1] != commits[2] ||
+		commits[3].BaseRevision != 3 || commits[0].IdempotencyKey == commits[1].IdempotencyKey ||
+		commits[0].UploadID == commits[1].UploadID {
+		t.Fatalf("rejected payload or ambiguous replay changed incorrectly: %+v", commits)
+	}
+	digest := sha256.Sum256([]byte("two"))
+	if len(plans[1].Files) != 1 || plans[1].Files[0].SHA256 != hex.EncodeToString(digest[:]) {
+		t.Fatalf("conflict retry did not capture the current sources: %+v", plans[1])
+	}
+}
+
+func TestRealtimeCompletionFallsBackWhenEventAndJobDisagree(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "main.tex"), []byte("source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	observation := liveObservation{reload: make(chan struct{}, 1)}
+	committed := make(chan struct{})
+	var stateReads, jobReads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/uploads/plans":
+			_ = json.NewEncoder(w).Encode(protocol.UploadPlan{UploadID: "upl_test"})
+		case "/v1/sessions/ses_test/revisions":
+			_ = json.NewEncoder(w).Encode(protocol.Job{ID: "job_1", SessionID: "ses_test", Revision: 1})
+			close(committed)
+		case "/v1/jobs/job_1":
+			jobReads.Add(1)
+			// The event claims success, while the immutable job records failure.
+			_ = json.NewEncoder(w).Encode(protocol.Job{
+				ID: "job_1", SessionID: "ses_test", Revision: 1, Status: "failed", Error: "actual failure",
+			})
+			if stateReads.Load() > 0 {
+				observation.reload <- struct{}{}
+			}
+		case "/v1/sessions/ses_test":
+			stateReads.Add(1)
+			_ = json.NewEncoder(w).Encode(protocol.Session{ID: "ses_test", Revision: 1, LatestJobID: "job_1"})
+		case "/v1/sessions/ses_test/events":
+			select {
+			case <-r.Context().Done():
+				return
+			case <-committed:
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(
+				w,
+				"data: {\"sequence\":1,\"type\":\"finished\",\"jobId\":\"job_1\",\"revision\":1,\"status\":\"succeeded\"}\n\n",
+			)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	c, err := client.New(server.URL, "", time.Second, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ProjectRoot, c.ProjectID, c.UploadMode = root, "paper", "all"
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	code, _, stderr := captureCommandOutput(t, func() int {
+		return runLiveSession(ctx, c, protocol.CompileRequest{Entry: "main.tex", Engine: "xelatex"},
+			compileOptions{timeout: time.Second}, protocol.Metadata{}, protocol.Session{ID: "ses_test"}, observation)
+	})
+	if code != reloadLiveSettings || stateReads.Load() != 1 || jobReads.Load() != 2 ||
+		!strings.Contains(stderr, "actual failure") {
+		t.Fatalf("unusable completion did not refresh state: code=%d states=%d jobs=%d log=%s",
+			code, stateReads.Load(), jobReads.Load(), stderr)
+	}
+}
+
+func TestRealtimeExpiredCompletionRefreshesToNewerSuccess(t *testing.T) {
+	for _, expired := range []string{"job", "result"} {
+		t.Run(expired, func(t *testing.T) {
+			root := t.TempDir()
+			output := t.TempDir()
+			if err := os.WriteFile(filepath.Join(root, "main.tex"), []byte("source"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			pdf := "newest verified PDF"
+			digest := sha256.Sum256([]byte(pdf))
+			result := protocol.CompileResult{
+				ProtocolVersion: protocol.Version, RequestID: "job_2", SessionID: "ses_test", Revision: 2,
+				Entry: "main.tex", Engine: "xelatex", Success: true,
+				Artifacts: []protocol.Artifact{
+					{Path: "main.pdf", Size: int64(len(pdf)), SHA256: hex.EncodeToString(digest[:])},
+				},
+			}
+			newJob := protocol.Job{
+				ID:        "job_2",
+				SessionID: "ses_test",
+				Revision:  2,
+				Status:    "succeeded",
+				Result:    &result,
+			}
+			archive := packArchive(t, result, map[string]string{"main.pdf": pdf})
+			committed := make(chan struct{})
+			var states, oldReads, newReads, downloads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/uploads/plans":
+					_ = json.NewEncoder(w).Encode(protocol.UploadPlan{UploadID: "upl_test"})
+				case "/v1/sessions/ses_test/revisions":
+					_ = json.NewEncoder(w).Encode(newJob)
+					close(committed)
+				case "/v1/sessions/ses_test":
+					states.Add(1)
+					_ = json.NewEncoder(w).Encode(protocol.Session{
+						ID: "ses_test", Revision: 2, LatestJobID: "job_2", LastSuccessfulJobID: "job_2",
+					})
+				case "/v1/jobs/job_1":
+					oldReads.Add(1)
+					if expired == "job" {
+						http.NotFound(w, r)
+						return
+					}
+					oldResult := result
+					oldResult.RequestID, oldResult.Revision = "job_1", 1
+					_ = json.NewEncoder(w).Encode(protocol.Job{
+						ID: "job_1", SessionID: "ses_test", Revision: 1, Status: "succeeded", Result: &oldResult,
+					})
+				case "/v1/jobs/job_2":
+					newReads.Add(1)
+					_ = json.NewEncoder(w).Encode(newJob)
+				case "/v1/jobs/job_2/result":
+					downloads.Add(1)
+					_, _ = w.Write(archive)
+				case "/v1/sessions/ses_test/events":
+					select {
+					case <-r.Context().Done():
+						return
+					case <-committed:
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprint(
+						w,
+						"data: {\"sequence\":1,\"type\":\"finished\",\"jobId\":\"job_1\",\"revision\":1,\"status\":\"succeeded\"}\n\n",
+					)
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			c, err := client.New(server.URL, "", time.Second, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.ProjectRoot, c.ProjectID, c.UploadMode = root, "paper", "all"
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			published := make(chan struct{})
+			go func() {
+				defer close(published)
+				ticker := time.NewTicker(time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						pointers, _ := filepath.Glob(filepath.Join(output, ".latexmk-live", "*", "current.json"))
+						if len(pointers) > 0 {
+							cancel()
+							return
+						}
+					}
+				}
+			}()
+			code, _, stderr := captureCommandOutput(t, func() int {
+				return runLiveSession(ctx, c, protocol.CompileRequest{Entry: "main.tex", Engine: "xelatex"},
+					compileOptions{timeout: time.Second, outDir: output}, protocol.Metadata{},
+					protocol.Session{ID: "ses_test", Revision: 1}, liveObservation{})
+			})
+			<-published
+			if code != 0 || states.Load() != 1 || oldReads.Load() != 1 || newReads.Load() != 1 ||
+				downloads.Load() != 1 {
+				t.Fatalf("expired %s lost newer success: code=%d states=%d old=%d new=%d downloads=%d log=%s",
+					expired, code, states.Load(), oldReads.Load(), newReads.Load(), downloads.Load(), stderr)
+			}
+			pointers, _ := filepath.Glob(filepath.Join(output, ".latexmk-live", "*", "current.json"))
+			if len(pointers) != 1 {
+				t.Fatalf("newer success was not published: %s", stderr)
+			}
+			raw, err := os.ReadFile(pointers[0])
+			var publication client.LivePublication
+			if err != nil || json.Unmarshal(raw, &publication) != nil || publication.JobID != "job_2" {
+				t.Fatalf("wrong preview after expired completion: %s %v", raw, err)
+			}
+		})
+	}
+}
+
+func TestSessionObservationCoalescesCompletionsIntoResync(t *testing.T) {
+	reconnected := make(chan struct{})
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) > 1 {
+			close(reconnected)
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for index, status := range []string{"succeeded", "failed"} {
+			_, _ = fmt.Fprintf(
+				w,
+				"data: {\"sequence\":%d,\"type\":\"finished\",\"jobId\":\"job_%s\",\"revision\":1,\"status\":%q}\n\n",
+				index+1,
+				status,
+				status,
+			)
+		}
+	}))
+	defer server.Close()
+	c, err := client.New(server.URL, "", time.Second, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	events := observeSession(ctx, c, "ses_test", nil)
+	// Reconnection starts after the first response and both callbacks finish.
+	select {
+	case <-reconnected:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if event := <-events; event.Type != "resync" || event.Sequence != 2 {
+		t.Fatalf("coalesced success/failure did not force state reconciliation: %+v", event)
+	}
+}
 
 func TestRealtimeRetriesTransientDiagnosticDownload(t *testing.T) {
 	t.Setenv("LATEXMK_REALTIME_DIAGNOSTICS", "1")

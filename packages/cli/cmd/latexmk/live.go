@@ -20,6 +20,7 @@ import (
 const reloadLiveSettings = -20
 
 var errLiveSettingsChanged = errors.New("realtime settings changed")
+var errLiveEventStateChanged = errors.New("session event does not match its job")
 
 func runLive(c *client.Client, request protocol.CompileRequest, opts compileOptions) (code int) {
 	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -157,12 +158,13 @@ func runLiveSession(
 	publishedJobID, diagnosticJobID := "", ""
 	displayed := uint64(0)
 	var attempt, pendingAttempt uint64
-	submit := func(trigger string) error {
+	conflicts := 0
+	submit := func(submitTrigger string) error {
 		operation, finish := context.WithTimeout(ctx, opts.timeout)
 		defer finish()
 		attempt++
 		timing.record(time.Time{}, liveTimingEvent{
-			Event: "submit_start", SessionID: session.ID, Attempt: attempt, Trigger: trigger, OK: true,
+			Event: "submit_start", SessionID: session.ID, Attempt: attempt, Trigger: submitTrigger, OK: true,
 		})
 		acceptPending := func() error {
 			started := timing.start()
@@ -174,12 +176,39 @@ func runLiveSession(
 			if err != nil {
 				var failure *client.HTTPError
 				if errors.As(err, &failure) && failure.StatusCode == http.StatusConflict {
+					// A conflict definitively rejected this payload. Ambiguous
+					// failures retain it unchanged for exact receipt replay.
 					releaseBuildNaming(pendingExport)
-					pending = nil
+					pending, pendingFiles = nil, nil
+					pendingExport = compileOptions{}
+					lastFiles = nil
+					dirty = true
+					started := timing.start()
+					state, refreshErr := c.GetSession(operation, session.ID)
+					timing.record(started, liveTimingEvent{
+						Event: "submit_state", SessionID: session.ID, Attempt: attempt, OK: refreshErr == nil,
+					})
+					if refreshErr != nil {
+						return refreshErr
+					}
+					session = state
+					pruneExports(state)
+					conflicts++
+					if conflicts == 1 {
+						select {
+						case trigger <- struct{}{}:
+						default:
+						}
+					}
 				}
 				return err
 			}
-			session.Revision, session.LatestJobID = job.Revision, job.ID
+			conflicts = 0
+			// Receipt replay may resolve an older admission after a state read
+			// has already confirmed a newer revision from another writer.
+			if job.Revision >= session.Revision {
+				session.Revision, session.LatestJobID = job.Revision, job.ID
+			}
 			revisionExports[job.ID] = pendingExport
 			lastFiles = pendingFiles
 			pending, pendingFiles = nil, nil
@@ -251,21 +280,25 @@ func runLiveSession(
 			dirty = false
 			return nil
 		}
-		started := timing.start()
-		state, err := c.GetSession(operation, session.ID)
-		timing.record(started, liveTimingEvent{
-			Event: "submit_state", SessionID: session.ID, Attempt: attempt, OK: err == nil,
-		})
-		if err != nil {
-			return err
+		// Periodic reads usually prune these entries. Bound them even when a
+		// proxy permits admissions while repeatedly failing state reads.
+		if len(revisionExports) >= 64 {
+			started := timing.start()
+			state, err := c.GetSession(operation, session.ID)
+			timing.record(started, liveTimingEvent{
+				Event: "submit_state", SessionID: session.ID, Attempt: attempt, OK: err == nil,
+			})
+			if err != nil {
+				return err
+			}
+			session = state
+			pruneExports(state)
 		}
-		session = state
-		pruneExports(state)
 		key, err := liveIdempotencyKey()
 		if err != nil {
 			return err
 		}
-		started = timing.start()
+		started := timing.start()
 		prepared, err := c.PrepareRevision(operation, session, request, frozen.Frozen, key)
 		timing.record(started, liveTimingEvent{
 			Event: "upload", SessionID: session.ID, Attempt: attempt, OK: err == nil,
@@ -284,23 +317,37 @@ func runLiveSession(
 		dirty = false
 		return nil
 	}
-	report := func(reportTrigger string) error {
+	report := func(reportTrigger string, event *protocol.SessionEvent) error {
 		operation, finish := context.WithTimeout(ctx, opts.timeout)
 		defer finish()
-		started := timing.start()
-		state, err := c.GetSession(operation, session.ID)
-		var unreportedJob string
-		if state.LastSuccessfulJobID != publishedJobID {
-			unreportedJob = state.LastSuccessfulJobID
+		state := session
+		successID, diagnosticID := "", ""
+		if event == nil {
+			started := timing.start()
+			var err error
+			state, err = c.GetSession(operation, session.ID)
+			var unreportedJob string
+			if state.LastSuccessfulJobID != publishedJobID {
+				unreportedJob = state.LastSuccessfulJobID
+			}
+			timing.record(started, liveTimingEvent{
+				Event:     "report_state",
+				SessionID: session.ID,
+				JobID:     unreportedJob,
+				Trigger:   reportTrigger,
+				OK:        err == nil,
+			})
+			if err != nil {
+				return err
+			}
+			session = state
+			pruneExports(state)
+			successID, diagnosticID = state.LastSuccessfulJobID, state.LatestJobID
+		} else if event.Status == "succeeded" {
+			successID = event.JobID
+		} else if event.Status == "failed" {
+			diagnosticID = event.JobID
 		}
-		timing.record(started, liveTimingEvent{
-			Event: "report_state", SessionID: session.ID, JobID: unreportedJob, Trigger: reportTrigger, OK: err == nil,
-		})
-		if err != nil {
-			return err
-		}
-		session = state
-		pruneExports(state)
 		// Deliver a completed success even if newer input is pending, but never move
 		// backwards. Consumers can compare its revision with the session's wanted one.
 		getJob := func(id string) (protocol.Job, error) {
@@ -310,10 +357,14 @@ func runLiveSession(
 				Event: "result_metadata", SessionID: session.ID, JobID: id, Revision: job.Revision,
 				Trigger: reportTrigger, OK: err == nil,
 			})
+			if err == nil && event != nil && (job.ID != event.JobID || job.SessionID != session.ID ||
+				job.Revision != event.Revision || job.Status != event.Status) {
+				return job, errLiveEventStateChanged
+			}
 			return job, err
 		}
-		if state.LastSuccessfulJobID != "" && state.LastSuccessfulJobID != publishedJobID {
-			job, err := getJob(state.LastSuccessfulJobID)
+		if successID != "" && successID != publishedJobID {
+			job, err := getJob(successID)
 			if err != nil {
 				return err
 			}
@@ -369,10 +420,10 @@ func runLiveSession(
 				}
 			}
 		}
-		if state.LatestJobID == "" || state.LatestJobID == publishedJobID || state.LatestJobID == diagnosticJobID {
+		if diagnosticID == "" || diagnosticID == publishedJobID || diagnosticID == diagnosticJobID {
 			return nil
 		}
-		job, err := getJob(state.LatestJobID)
+		job, err := getJob(diagnosticID)
 		if err != nil {
 			return err
 		}
@@ -385,7 +436,7 @@ func runLiveSession(
 			diagnosticJobID = job.ID
 			return nil
 		}
-		started = timing.start()
+		started := timing.start()
 		out, _, err := c.DownloadLiveResult(operation, job, request, opts.outDir)
 		timing.record(started, liveTimingEvent{
 			Event: "download_diagnostic", SessionID: session.ID, JobID: job.ID, Revision: job.Revision,
@@ -453,7 +504,7 @@ func runLiveSession(
 				return code
 			}
 		case <-poll.C:
-			if code := handle(report("poll")); code != -2 {
+			if code := handle(report("poll", nil)); code != -2 {
 				return code
 			}
 			// Retry disconnected uploads even when no further editor event occurs.
@@ -462,8 +513,28 @@ func runLiveSession(
 					return code
 				}
 			}
-		case <-events:
-			if code := handle(report("event")); code != -2 {
+		case event := <-events:
+			if event.Type == "finished" && event.Revision > 0 && event.JobID != "" {
+				if event.Status == "succeeded" && event.Revision <= displayed ||
+					event.Status == "failed" && (event.Revision < session.Revision || event.JobID == diagnosticJobID) {
+					continue
+				}
+			}
+			_, hasNaming := revisionExports[event.JobID]
+			direct := event.Type == "finished" && event.JobID != "" && event.Revision > 0 &&
+				event.Revision <= session.Revision &&
+				(event.Status == "succeeded" && (opts.naming == nil || hasNaming) ||
+					event.Status == "failed" && event.JobID == session.LatestJobID)
+			var err error
+			if direct {
+				err = report("event", &event)
+			}
+			var failure *client.HTTPError
+			expiredJob := errors.As(err, &failure) && failure.StatusCode == http.StatusNotFound
+			if !direct || errors.Is(err, errLiveEventStateChanged) || expiredJob {
+				err = report("event", nil)
+			}
+			if code := handle(err); code != -2 {
 				return code
 			}
 		}
