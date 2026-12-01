@@ -144,4 +144,6 @@ Logs are JSON and include `request_id`; they do not log project content, tokens,
 
 `compile job stages` logs include queue, materialization, execution, result archive, persistence, cache publication and total worker timings, correlated by job/session/revision. `compile_runner_ms` is nested in execution and covers the final compiler attempt plus artifact collection; `execute_overhead_ms` is the remainder and may include an earlier failed warm attempt. `workspace_reuse` and `cold_retry` distinguish those paths. Do not sum nested measurements into the total again.
 
+`isolated compile stages` further splits each container attempt into input archive preparation, the Docker invocation, response extraction, result decoding, checkpoint validation and cleanup, with nanosecond measurements. Job and attempt identifiers distinguish a warm failure from its cold retry. The Docker invocation includes the worker and streamed output; it does not separately measure container startup.
+
 Client-side stage timing is off unless that CLI process sets `LATEXMK_REALTIME_DIAGNOSTICS=1`. It writes `realtime_diagnostics` JSON lines to stderr. Use [controlled realtime measurements](REALTIME.md#stage-timing-and-controlled-measurements) to correlate client/server phases; enabling this variable on the server does not instrument a remote CLI.

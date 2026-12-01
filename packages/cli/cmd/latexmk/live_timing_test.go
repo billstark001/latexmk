@@ -156,12 +156,13 @@ func TestLiveTimingCorrelatesSubmissionAndPublicationWithoutSourceData(t *testin
 			}
 			archive := packArchive(t, result, map[string]string{"private-source.pdf": pdf})
 			finishedEvent, err := json.Marshal(protocol.SessionEvent{
-				Sequence: 1, Type: "finished", JobID: job.ID, Revision: job.Revision,
+				Sequence: 1, Type: "finished", JobID: job.ID, Revision: job.Revision, Status: job.Status,
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			var admitted atomic.Bool
+			var stateReads atomic.Int32
 			committed := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
@@ -173,6 +174,7 @@ func TestLiveTimingCorrelatesSubmissionAndPublicationWithoutSourceData(t *testin
 					}
 					_ = json.NewEncoder(w).Encode(job)
 				case "/v1/sessions/ses_timing":
+					stateReads.Add(1)
 					session := protocol.Session{ID: "ses_timing"}
 					if admitted.Load() {
 						session.Revision, session.LatestJobID, session.LastSuccessfulJobID = 1, job.ID, job.ID
@@ -245,6 +247,9 @@ func TestLiveTimingCorrelatesSubmissionAndPublicationWithoutSourceData(t *testin
 			if data, err := os.ReadFile(filepath.Join(root, "export-private.pdf")); err != nil || string(data) != pdf {
 				t.Fatalf("publication failed: %q, %v; stderr=%s", data, err, stderr)
 			}
+			if stateReads.Load() != 0 {
+				t.Fatalf("ordinary admission/publication refreshed session state %d times", stateReads.Load())
+			}
 			events := readLiveTiming(t, stderr)
 			if !enabled {
 				if len(events) != 0 {
@@ -259,12 +264,12 @@ func TestLiveTimingCorrelatesSubmissionAndPublicationWithoutSourceData(t *testin
 				}
 				byName[event.Event] = event
 			}
-			for _, name := range []string{"submit_start", "capture", "submit_state", "upload", "commit", "event_received", "report_state", "result_metadata", "download_publish", "export"} {
+			for _, name := range []string{"submit_start", "capture", "upload", "commit", "event_received", "result_metadata", "download_publish", "export"} {
 				if _, ok := byName[name]; !ok {
 					t.Fatalf("missing phase %s: %s", name, stderr)
 				}
 			}
-			for _, name := range []string{"capture", "submit_state", "upload", "commit"} {
+			for _, name := range []string{"capture", "upload", "commit"} {
 				if event := byName[name]; event.Attempt != byName["submit_start"].Attempt || event.DurationNS == nil ||
 					*event.DurationNS < 0 {
 					t.Fatalf("phase not linked to measured submit: %+v", byName[name])

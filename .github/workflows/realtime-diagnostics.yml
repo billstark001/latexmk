@@ -12,6 +12,10 @@ on:
         type: string
         default: '10'
         required: true
+      baseline:
+        description: Optional full baseline commit for worker/HTTP comparison at 0/80 ms response-header delay
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -26,6 +30,7 @@ jobs:
     env:
       BASE_IMAGE: ${{ inputs.image }}
       SAMPLES: ${{ inputs.samples }}
+      BASELINE_COMMIT: ${{ inputs.baseline }}
       OUTPUT: dist/realtime-diagnostics
       REGISTRY: latexmk-diagnostics-registry-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
@@ -50,36 +55,61 @@ jobs:
           spec.loader.exec_module(module)
           module.pinned_image(os.environ['BASE_IMAGE'])
           module.sample_count(os.environ['SAMPLES'])
+          baseline = os.environ['BASELINE_COMMIT']
+          import re
+          if baseline and not re.fullmatch(r'[0-9a-f]{40}', baseline):
+              raise ValueError('baseline must be a full commit SHA')
           print('Validated digest-pinned image and sample count')
           PY
+      - uses: actions/checkout@v4
+        if: inputs.baseline != ''
+        with:
+          ref: ${{ inputs.baseline }}
+          path: dist/diagnostic-baseline
+          persist-credentials: false
       - name: Build host CLI and Linux server from this commit
         env:
           GOWORK: 'off'
           CGO_ENABLED: '0'
         run: |
-          mkdir -p dist/diagnostic-image packages/cli/dist
+          mkdir -p dist/diagnostic-image/candidate packages/cli/dist
           (cd packages/cli && go build -trimpath -ldflags "-X main.commit=$GITHUB_SHA" -o dist/latexmk ./cmd/latexmk) 2>&1 | tee "$OUTPUT/build-cli.log"
-          (cd packages/server && GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-X main.commit=$GITHUB_SHA" -o ../../dist/diagnostic-image/latexmk-server ./cmd/server) 2>&1 | tee "$OUTPUT/build-server.log"
-          sha256sum packages/cli/dist/latexmk dist/diagnostic-image/latexmk-server > "$OUTPUT/binaries.sha256"
-      - name: Build one disposable controller and worker image
+          (cd packages/server && GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-X main.commit=$GITHUB_SHA" -o ../../dist/diagnostic-image/candidate/latexmk-server ./cmd/server) 2>&1 | tee "$OUTPUT/build-server.log"
+          sha256sum packages/cli/dist/latexmk dist/diagnostic-image/candidate/latexmk-server > "$OUTPUT/binaries.sha256"
+          if test -n "$BASELINE_COMMIT"; then
+            mkdir -p dist/diagnostic-image/baseline
+            baseline_root="$GITHUB_WORKSPACE/dist/diagnostic-baseline"
+            (cd "$baseline_root/packages/cli" && go build -trimpath -ldflags "-X main.commit=$BASELINE_COMMIT" -o dist/latexmk ./cmd/latexmk) 2>&1 | tee "$OUTPUT/build-baseline-cli.log"
+            (cd "$baseline_root/packages/server" && GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-X main.commit=$BASELINE_COMMIT" -o "$GITHUB_WORKSPACE/dist/diagnostic-image/baseline/latexmk-server" ./cmd/server) 2>&1 | tee "$OUTPUT/build-baseline-server.log"
+            sha256sum "$baseline_root/packages/cli/dist/latexmk" dist/diagnostic-image/baseline/latexmk-server >> "$OUTPUT/binaries.sha256"
+          fi
+      - name: Build disposable controller and worker images
         id: candidate
         run: |
           docker run --detach --name "$REGISTRY" --publish 127.0.0.1:5000:5000 registry:3 > "$OUTPUT/registry.log"
           docker pull --platform linux/amd64 "$BASE_IMAGE" 2>&1 | tee "$OUTPUT/pull.log"
-          cat > dist/diagnostic-image/Dockerfile <<'DOCKERFILE'
+          cat > dist/diagnostic-image/candidate/Dockerfile <<'DOCKERFILE'
           ARG BASE_IMAGE
           FROM ${BASE_IMAGE}
           COPY --chmod=0755 latexmk-server /usr/local/bin/latexmk-server
           DOCKERFILE
-          candidate="localhost:5000/latexmk-diagnostics:$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          echo "tag=$candidate" >> "$GITHUB_OUTPUT"
-          server_sha=$(sha256sum dist/diagnostic-image/latexmk-server | cut -d ' ' -f 1)
-          docker build --pull=false --platform linux/amd64 --build-arg "BASE_IMAGE=$BASE_IMAGE" --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "org.opencontainers.image.base.name=$BASE_IMAGE" --label "latexmk.server.sha256=$server_sha" --tag "$candidate" dist/diagnostic-image 2>&1 | tee "$OUTPUT/build-image.log"
-          # This is the only push: an unauthenticated loopback registry on this runner.
-          docker push "$candidate" 2>&1 | tee "$OUTPUT/local-registry.log"
-          repository=${candidate%:*}
-          reference=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$candidate" | awk -v prefix="$repository@" 'index($0, prefix) == 1 {print}')
-          REFERENCE="$reference" python3 - <<'PY'
+          variants=(candidate)
+          if test -n "$BASELINE_COMMIT"; then
+            variants+=(baseline)
+            cp dist/diagnostic-image/candidate/Dockerfile dist/diagnostic-image/baseline/Dockerfile
+          fi
+          for variant in "${variants[@]}"; do
+            revision="$GITHUB_SHA"
+            if test "$variant" = baseline; then revision="$BASELINE_COMMIT"; fi
+            candidate="localhost:5000/latexmk-diagnostics:$variant-$revision-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            echo "$variant-tag=$candidate" >> "$GITHUB_OUTPUT"
+            server_sha=$(sha256sum "dist/diagnostic-image/$variant/latexmk-server" | cut -d ' ' -f 1)
+            docker build --pull=false --platform linux/amd64 --build-arg "BASE_IMAGE=$BASE_IMAGE" --label "org.opencontainers.image.revision=$revision" --label "org.opencontainers.image.base.name=$BASE_IMAGE" --label "latexmk.server.sha256=$server_sha" --tag "$candidate" "dist/diagnostic-image/$variant" 2>&1 | tee "$OUTPUT/build-image-$variant.log"
+            # Push only to the unauthenticated loopback registry on this runner.
+            docker push "$candidate" 2>&1 | tee "$OUTPUT/local-registry-$variant.log"
+            repository=${candidate%:*}
+            reference=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$candidate" | awk -v prefix="$repository@" 'index($0, prefix) == 1 {print}')
+            REFERENCE="$reference" python3 - <<'PY'
           import importlib.util
           import os
           spec = importlib.util.spec_from_file_location('diagnostics', 'scripts/realtime-diagnostics.py')
@@ -87,26 +117,38 @@ jobs:
           spec.loader.exec_module(module)
           module.pinned_image(os.environ['REFERENCE'])
           PY
-          echo "image=$reference" >> "$GITHUB_OUTPUT"
+            echo "$variant-image=$reference" >> "$GITHUB_OUTPUT"
+            printf '%s\n' "$reference" > "$OUTPUT/measured-image-$variant.txt"
+          done
           printf '%s\n' "$BASE_IMAGE" > "$OUTPUT/base-image.txt"
-          printf '%s\n' "$reference" > "$OUTPUT/measured-image.txt"
       - name: Install PDF validation tool
         run: |
           if ! command -v pdftotext >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y poppler-utils
           fi
-      - name: Measure static debounce and workspace conditions
+      - name: Verify real worker lifecycle
+        if: inputs.baseline != ''
         env:
-          DIAGNOSTIC_IMAGE: ${{ steps.candidate.outputs.image }}
+          DIAGNOSTIC_IMAGE: ${{ steps.candidate.outputs.candidate-image }}
         run: |
+          python3 scripts/realtime-e2e.py --image "$DIAGNOSTIC_IMAGE" --cli packages/cli/dist/latexmk 2>&1 | tee "$OUTPUT/worker-e2e.log"
+      - name: Measure realtime conditions
+        env:
+          DIAGNOSTIC_IMAGE: ${{ steps.candidate.outputs.candidate-image }}
+          BASELINE_IMAGE: ${{ steps.candidate.outputs.baseline-image }}
+        run: |
+          comparison=()
+          if test -n "$BASELINE_COMMIT"; then
+            comparison=(--baseline-image "$BASELINE_IMAGE" --baseline-cli dist/diagnostic-baseline/packages/cli/dist/latexmk --baseline-checkout dist/diagnostic-baseline --baseline-commit "$BASELINE_COMMIT")
+          fi
           python3 scripts/realtime-diagnostics.py \
             --image "$DIAGNOSTIC_IMAGE" \
             --base-image "$BASE_IMAGE" \
             --cli packages/cli/dist/latexmk \
             --samples "$SAMPLES" \
             --expected-commit "$GITHUB_SHA" \
-            --output "$OUTPUT" 2>&1 | tee "$OUTPUT/benchmark.log"
+            --output "$OUTPUT" "${comparison[@]}" 2>&1 | tee "$OUTPUT/benchmark.log"
       - name: Require complete measurement evidence
         if: always()
         run: |
@@ -119,7 +161,10 @@ jobs:
           module = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(module)
           raw = json.loads((Path(os.environ['OUTPUT']) / 'raw.json').read_text())
-          module.require_complete_report(raw, int(os.environ['SAMPLES']), os.environ['GITHUB_SHA'])
+          if os.environ['BASELINE_COMMIT']:
+              module.require_complete_comparison(raw, int(os.environ['SAMPLES']), os.environ['BASELINE_COMMIT'], os.environ['GITHUB_SHA'])
+          else:
+              module.require_complete_report(raw, int(os.environ['SAMPLES']), os.environ['GITHUB_SHA'])
           print('Verified complete samples, stage/count coverage and commit provenance')
           PY
       - name: Add complete or partial measurements to run summary
@@ -131,8 +176,10 @@ jobs:
       - name: Remove disposable image references
         if: always()
         env:
-          CANDIDATE: ${{ steps.candidate.outputs.tag }}
-          DIAGNOSTIC_IMAGE: ${{ steps.candidate.outputs.image }}
+          CANDIDATE: ${{ steps.candidate.outputs.candidate-tag }}
+          DIAGNOSTIC_IMAGE: ${{ steps.candidate.outputs.candidate-image }}
+          BASELINE_TAG: ${{ steps.candidate.outputs.baseline-tag }}
+          BASELINE_IMAGE: ${{ steps.candidate.outputs.baseline-image }}
         run: |
           cleanup_status=0
           # Each cleanup boundary runs even when raw.json is unreadable or Docker times out.
@@ -149,7 +196,7 @@ jobs:
               print(error)
           raise SystemExit(bool(errors))
           PYTHON
-          for image in "$DIAGNOSTIC_IMAGE" "$CANDIDATE" "$BASE_IMAGE"; do
+          for image in "$DIAGNOSTIC_IMAGE" "$CANDIDATE" "$BASELINE_IMAGE" "$BASELINE_TAG" "$BASE_IMAGE"; do
             if test -n "$image"; then timeout 30s docker image rm "$image" || true; fi
           done
           timeout 30s docker rm --force -v "$REGISTRY" || true
