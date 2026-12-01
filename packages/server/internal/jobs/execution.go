@@ -321,6 +321,15 @@ func (m *Manager) runIsolated(
 		e.output = failedOutput(rec, sourceErr)
 		return
 	}
+	observe := func(t sandbox.AttemptTimings) {
+		m.logger.Info("isolated compile stages",
+			"job_id", rec.Job.ID, "attempt_id", t.AttemptID, "warm", t.Warm,
+			"docker_succeeded", t.DockerSucceeded, "cleanup_attempted", t.CleanupAttempted,
+			"input_archive_ns", t.InputArchiveNS, "docker_run_ns", t.DockerRunNS,
+			"response_extract_ns", t.ResponseExtractNS, "result_decode_ns", t.ResultDecodeNS,
+			"checkpoint_validate_ns", t.CheckpointValidateNS, "cleanup_ns", t.CleanupNS, "total_ns", t.TotalNS,
+		)
+	}
 	var err error
 	e.output, e.checkpoint, err = sandbox.Run(
 		ctx,
@@ -334,6 +343,7 @@ func (m *Manager) runIsolated(
 		filepath.Join(workspace.Path, "isolated"),
 		e.sessionCheckpoint,
 		inputs,
+		observe,
 	)
 	// A completed compiler error cannot mutate the previous checkpoint: each
 	// attempt restores a private copy. Invalid transport/state is discarded.
@@ -354,6 +364,7 @@ func (m *Manager) runIsolated(
 			filepath.Join(workspace.Path, "isolated-cold"),
 			e.sessionCheckpoint,
 			inputs,
+			observe,
 		)
 	}
 	if err != nil {
