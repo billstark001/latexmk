@@ -23,6 +23,22 @@ import (
 	"github.com/billstark001/latexmk/packages/shared/safefs"
 )
 
+// AttemptTimings measures controller orchestration, including deferred cleanup.
+// DockerRunNS includes container startup, the worker and its streamed response.
+type AttemptTimings struct {
+	AttemptID            string
+	Warm                 bool
+	DockerSucceeded      bool
+	CleanupAttempted     bool
+	InputArchiveNS       int64
+	DockerRunNS          int64
+	ResponseExtractNS    int64
+	ResultDecodeNS       int64
+	CheckpointValidateNS int64
+	CleanupNS            int64
+	TotalNS              int64
+}
+
 // Run gives each compile attempt a new container, PID namespace and quota-bound
 // tmpfs. Only verified bytes travel over stdin/stdout; Docker mounts no host data.
 func Run(
@@ -37,13 +53,23 @@ func Run(
 	destination string,
 	exportCheckpoint bool,
 	resourceInput compile.ResourceInput,
+	observe func(AttemptTimings),
 ) (compile.Output, string, error) {
+	started := time.Now()
+	timings := AttemptTimings{AttemptID: id, Warm: checkpoint != ""}
+	defer func() {
+		timings.TotalNS = time.Since(started).Nanoseconds()
+		if observe != nil {
+			observe(timings)
+		}
+	}()
 	if cfg.RunnerImage == "" {
 		return compile.Output{}, "", errors.New("isolated runner is not configured")
 	}
 	if err := ensureDir(destination); err != nil {
 		return compile.Output{}, "", err
 	}
+	archiveStarted := time.Now()
 	warm := checkpoint != ""
 	payload := workerRequest{
 		MaxResourceFiles: cfg.MaxResourceFiles,
@@ -128,7 +154,9 @@ func Run(
 		members = append(members, archiveMember{name: "checkpoint.tar.gz", file: file})
 	}
 	inputPath := filepath.Join(destination, "input.tar.gz")
-	if err := writeArchiveFile(inputPath, members, cfg.RunnerWorkspaceBytes, gzip.BestSpeed); err != nil {
+	err = writeArchiveFile(inputPath, members, cfg.RunnerWorkspaceBytes, gzip.BestSpeed)
+	timings.InputArchiveNS = time.Since(archiveStarted).Nanoseconds()
+	if err != nil {
 		return compile.Output{}, "", err
 	}
 	input, err := os.Open(inputPath)
@@ -144,14 +172,23 @@ func Run(
 	}
 	defer func() { _ = root.Close() }()
 	defer func() {
+		// Attached docker run --rm waits for removal before successful exit.
+		// Ambiguous exits still need force removal to stop any surviving worker.
+		if timings.DockerSucceeded {
+			return
+		}
+		cleanupStarted := time.Now()
+		timings.CleanupAttempted = true
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		_ = process.Run(
 			cleanupCtx,
 			process.Spec{Name: "docker", Args: []string{"rm", "--force", container}, MaxOutputBytes: 4096},
 		)
+		timings.CleanupNS = time.Since(cleanupStarted).Nanoseconds()
 	}()
 	var executed process.Result
+	dockerStarted := time.Now()
 	err = root.WriteExclusive("response.tar.gz", cfg.RunnerWorkspaceBytes*2, func(w io.Writer) error {
 		executed = process.Run(
 			ctx,
@@ -166,6 +203,8 @@ func Run(
 		)
 		return executed.Err
 	})
+	timings.DockerRunNS = time.Since(dockerStarted).Nanoseconds()
+	timings.DockerSucceeded = err == nil
 	if err != nil {
 		return compile.Output{}, "", fmt.Errorf("isolated runner failed: %w: %s", err, executed.Stderr)
 	}
@@ -178,11 +217,14 @@ func Run(
 	if err := ensureDir(outer); err != nil {
 		return compile.Output{}, "", err
 	}
-	if _, err := projectarchive.ExtractTarGz(
+	extractStarted := time.Now()
+	_, err = projectarchive.ExtractTarGz(
 		response,
 		outer,
 		projectarchive.Limits{MaxFiles: 2, MaxBytes: cfg.RunnerWorkspaceBytes * 2},
-	); err != nil {
+	)
+	timings.ResponseExtractNS = time.Since(extractStarted).Nanoseconds()
+	if err != nil {
 		return compile.Output{}, "", workerError(err)
 	}
 	resultRoot, err := safefs.Open(outer)
@@ -199,11 +241,13 @@ func Run(
 		_ = encoded.Close()
 		return compile.Output{}, "", err
 	}
+	decodeStarted := time.Now()
 	result, decodeErr := resultarchive.Decode(
 		encoded,
 		artifactRoot,
 		resultarchive.Limits{MaxFiles: cfg.MaxFiles, MaxArtifacts: cfg.MaxArtifactBytes, MaxLogs: cfg.MaxLogBytes},
 	)
+	timings.ResultDecodeNS = time.Since(decodeStarted).Nanoseconds()
 	if err := errors.Join(decodeErr, encoded.Close()); err != nil {
 		return compile.Output{}, "", workerError(err)
 	}
@@ -244,11 +288,14 @@ func Run(
 	if err := ensureDir(validation); err != nil {
 		return compile.Output{}, "", err
 	}
-	if _, err := projectarchive.ExtractTarGz(
+	validateStarted := time.Now()
+	_, err = projectarchive.ExtractTarGz(
 		cache,
 		validation,
 		projectarchive.Limits{MaxFiles: cfg.MaxFiles, MaxBytes: cfg.MaxCompileCacheBytes},
-	); err != nil {
+	)
+	timings.CheckpointValidateNS = time.Since(validateStarted).Nanoseconds()
+	if err != nil {
 		return compile.Output{}, "", workerError(err)
 	}
 	return result, filepath.Join(outer, "checkpoint.tar.gz"), nil
