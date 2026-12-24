@@ -1,6 +1,7 @@
 package exporthistory
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -35,6 +36,43 @@ func publish(t *testing.T, root, group, name, content string, keep *int) error {
 			return err
 		},
 	)
+}
+
+func TestAllUnchangedRequiresEveryRecordedFileToMatch(t *testing.T) {
+	root := t.TempDir()
+	names := []string{"paper.pdf", "release/source.zip"}
+	for _, name := range names {
+		if err := publish(t, root, name, name, "data", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want bool, candidates ...string) {
+		t.Helper()
+		if got, err := AllUnchanged(t.Context(), root, candidates); err != nil || got != want {
+			t.Fatalf("AllUnchanged(%v) = %v, %v, want %v", candidates, got, err, want)
+		}
+	}
+	check(true, names...)
+	check(false, names[0], "unknown.pdf")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := AllUnchanged(ctx, root, names); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled verification returned %v", err)
+	}
+	path := filepath.Join(root, names[0])
+	if err := os.WriteFile(path, []byte("edit"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(false, names...)
+	check(true, names[1])
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	check(false, names...)
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check(false, names...)
 }
 
 func TestCaseAliasesNeverDeleteTheNewestExport(t *testing.T) {

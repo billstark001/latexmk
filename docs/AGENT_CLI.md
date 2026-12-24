@@ -115,6 +115,8 @@ latexmk jobs cancel JOB_ID --json
 
 `latexmk name render --template TEMPLATE [entry|--target NAME] --json` previews context-aware names locally without credentials, state creation or a server. It returns command `name.render` with `template` and `resolved` in `data`; invalid templates/arguments use `invalid_arguments`. See [naming](NAMING.md) for variables and formats. Existing compile/files JSON contracts are unchanged.
 
+For conditional names, pass the whole template as one argument, preserving the double quotes in expressions such as `{git.dirty ? "-d" | ""}`. Use `data.resolved` for the preview. A subsequent command captures a new time and Git state. Pass the template itself to compilation or packing and use its reported destination.
+
 ## Logs, diagnostics, and artifacts
 
 ```sh

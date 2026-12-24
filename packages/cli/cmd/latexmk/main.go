@@ -29,7 +29,7 @@ import (
 )
 
 var (
-	version   = "0.5.1"
+	version   = "0.5.2"
 	commit    = "unknown"
 	buildDate = "unknown"
 )
@@ -1491,6 +1491,10 @@ Compile options:
   --watch-interval 500ms       Refresh selection and poll selected files
   --watch-debounce 500ms       Wait for rapid edits to settle before compiling
   --watch-max-wait 2.5s        Compile after this bound even during continuous edits
+
+Naming templates support {variable[:format]} and {condition ? value | value}.
+  {git.dirty ? "-d" | ""} adds a suffix for uncommitted changes.
+  {git.dirty ? datetime:compact | git.commitTime:compact} selects the timestamp.
 
 The executable may be symlinked as xelatex, lualatex, or pdflatex.
 Configuration is read from user/project JSON, .env.latexmk, environment and CLI flags.

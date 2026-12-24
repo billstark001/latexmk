@@ -22,6 +22,15 @@ All notable changes to latexmk are documented in this file. Entries follow the c
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-25
+
+This release updates the workspace, CLI, server and deploy packages.
+
+### Added
+
+- Use [conditional output names](docs/NAMING.md#conditional-names) in PDF exports, ZIP packages and local previews. Each branch can emit quoted text or a variable with its own format, such as `{git.dirty ? "-d" | ""}` or `{git.dirty ? datetime:compact | git.commitTime:compact}`.
+- Capture project-local Git changes and the HEAD committer timestamp with the configured naming scope and time zone. Untracked CLI state and unchanged, verified exports do not mark a project dirty.
+
 ### Changed
 
 - Log each isolated compile attempt's transport, execution, validation and cleanup timings. Skip the extra forced container removal after a successful attached Docker run.

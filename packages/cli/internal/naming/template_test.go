@@ -22,6 +22,7 @@ func TestTypedFormattingAndEscapes(t *testing.T) {
 		{"{datetime:iso8601}", "2026-10-22T01:02:03+09:00"},
 		{"{datetime:rfc3339nano}", "2026-10-22T01:02:03.123+09:00"},
 		{"{datetime:go:2006-01-02 15:04:05}", "2026-10-22 01:02:03"},
+		{"{datetime:go:15?04|05}", "01?02|03"},
 		{"{datetime:date}-{datetime:time}-{datetime:compact}", "2026-10-22-01-02-03-20261022T010203"},
 		{"plain {{braces}}", "plain {braces}"},
 	} {
@@ -35,6 +36,83 @@ func TestTypedFormattingAndEscapes(t *testing.T) {
 				t.Fatalf("got %q, %v; want %q", got, err, test.want)
 			}
 		})
+	}
+}
+
+func TestConditionalFormatting(t *testing.T) {
+	values := Values{
+		"datetime":   Time{Time: time.Date(2026, 10, 22, 1, 2, 3, 0, time.UTC)},
+		"git.commit": Hash("0123456789abcdef"),
+		"label":      String("{unexpanded}"),
+	}
+	for _, tc := range []struct{ source, yes, no string }{
+		{"{flag}", "true", "false"},
+		{`paper{flag ? "-d" | ""}.pdf`, "paper-d.pdf", "paper.pdf"},
+		{`{flag?"草稿"|"定稿"}`, "草稿", "定稿"},
+		{`{flag ? datetime:go:15:04:05 | git.commit:8}`, "01:02:03", "01234567"},
+		{`{flag ? "now" | datetime:date}`, "now", "2026-10-22"},
+		{`{flag ? label | "literal"}`, "{unexpanded}", "literal"},
+		{`{flag ? "a?|b" | "say \"no\""}`, "a?|b", `say "no"`},
+		{`{{flag}}{flag ? "-d" | ""}`, "{flag}-d", "{flag}"},
+	} {
+		template, err := Parse(tc.source)
+		if err != nil {
+			t.Fatalf("%q: %v", tc.source, err)
+		}
+		for flag, want := range map[Bool]string{true: tc.yes, false: tc.no} {
+			values["flag"] = flag
+			got, err := template.Render(values)
+			if err != nil || got != want {
+				t.Errorf("%q with flag=%t: got %q, %v, want %q", tc.source, flag, got, err, want)
+			}
+		}
+	}
+}
+
+func TestConditionalDependenciesAndLazyEvaluation(t *testing.T) {
+	template, err := Parse(`{name}{flag ? label | missing}{flag ? "!" | id:bad}{id:2}{name}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(template.Variables()); got != "[name flag label missing id]" {
+		t.Fatalf("conditional dependencies: %s", got)
+	}
+	values := Values{"name": String("a"), "label": String("b"), "id": Hash("abcd"), "flag": Bool(true)}
+	if got, err := template.Render(values); err != nil || got != "ab!aba" {
+		t.Fatalf("unselected branch affected output: %q, %v", got, err)
+	}
+	values["flag"] = Bool(false)
+	if _, err := template.Render(values); err == nil {
+		t.Fatal("accepted a missing variable in the selected branch")
+	}
+	values["missing"] = String("b")
+	if _, err := template.Render(values); err == nil {
+		t.Fatal("accepted an invalid format in the selected branch")
+	}
+}
+
+func TestInvalidConditions(t *testing.T) {
+	for _, source := range []string{
+		`{? "yes" | "no"}`, `{flag ? "yes"}`, `{flag ? | "no"}`, `{flag ? "yes" | }`,
+		`{flag ? a | b | c}`, `{flag ? a ? b | c}`, `{flag ? a | {b}}`, `{flag ? (a) | b}`,
+		`{flag ? a | b:}`, `{flag ? a | "b" c}`, `{flag ? "a | b}`, `{flag ? "\q" | b}`,
+		`{flag ? "\x00" | b}`, `{flag ? a | "\xff"}`, `{flag ? "a" : "b"}`,
+	} {
+		if _, err := Parse(source); err == nil {
+			t.Errorf("accepted invalid conditional %q", source)
+		}
+	}
+	template, err := Parse(`{flag ? "a" | "b"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, values := range []Values{nil, {"flag": String("true")}, {"flag": Hash("1")}} {
+		if _, err := template.Render(values); err == nil {
+			t.Errorf("accepted a missing or non-boolean condition: %v", values)
+		}
+	}
+	if _, err := Bool(true).Format("if:-d"); err == nil {
+		t.Fatal("conditionals must not be interpreted as boolean formats")
 	}
 }
 
@@ -87,17 +165,23 @@ func TestDependenciesAndCustomValuesAreIndependentOfCLI(t *testing.T) {
 }
 
 func TestOutputLimitIncludesLiteralAndExpandedBytes(t *testing.T) {
-	template, err := Parse("x{s}{s}")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := template.Render(Values{"s": String(strings.Repeat("x", MaxBytes/2))}); err == nil {
-		t.Fatal("unbounded output")
+	values := Values{"s": String(strings.Repeat("x", MaxBytes/2)), "flag": Bool(false)}
+	for _, source := range []string{"x{s}{s}", `x{s}{flag ? "" | s}`} {
+		template, err := Parse(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := template.Render(values); err == nil {
+			t.Fatalf("unbounded output from %q", source)
+		}
 	}
 }
 
 func FuzzTemplateGrammar(f *testing.F) {
-	for _, source := range []string{"{s}", "{{{s}}}", "{s:go:15:04}", "x}", "{{}"} {
+	for _, source := range []string{
+		"{s}", "{{{s}}}", "{s:go:15:04}", "x}", "{{}",
+		`{flag ? s | ""}`, `{flag ? "\"|" | s}`, `{flag ? s | {s}}`, `{flag ? "unterminated}`,
+	} {
 		f.Add(source)
 	}
 	f.Fuzz(func(t *testing.T, source string) {
@@ -105,7 +189,7 @@ func FuzzTemplateGrammar(f *testing.F) {
 		if err != nil {
 			return
 		}
-		output, err := template.Render(Values{"s": String("{s}")})
+		output, err := template.Render(Values{"s": String("{s}"), "flag": Bool(true)})
 		if err == nil && len(output) > MaxBytes {
 			t.Fatal("output limit bypassed")
 		}

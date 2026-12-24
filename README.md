@@ -97,6 +97,13 @@ No separate manifest or ignore file is required. Use `latexmk files` to preview 
 
 For a project with one configured build target, run `latexmk` directly. If it has several targets, set `defaultTarget` in `.latexmk.json` or pass `--target NAME`; see [build targets](docs/CONFIGURATION.md#build-targets-and-output).
 
+In a Git project, preview an [output name](docs/NAMING.md#conditional-names) locally. This example uses the commit time for a clean project and the current time with a `-d` suffix for uncommitted changes.
+
+```sh
+latexmk name render main.tex \
+  --template '{entry.stem}-{git.dirty ? datetime:compact | git.commitTime:compact}{git.dirty ? "-d" | ""}.pdf'
+```
+
 ## Documentation
 
 | Topic                                                            | Guide                                       |

@@ -15,7 +15,7 @@ latexmk name render --target paper \
 
 ## Syntax and values
 
-The grammar is `{variable[:format]}`. The first colon separates the variable from its complete format; additional colons belong to the format. `{{` and `}}` produce literal braces. Expanded values are inserted once and are never interpreted as more template syntax. Variable names are case-sensitive. Nesting and expressions are not supported.
+Use `{variable[:format]}` to insert a value. The first colon separates the variable from its complete format. Additional colons belong to the format. Use `{{` and `}}` for literal braces. Variable names are case-sensitive, and expansion happens once.
 
 | Variable | Default value | Supported format |
 | --- | --- | --- |
@@ -24,13 +24,40 @@ The grammar is `{variable[:format]}`. The first colon separates the variable fro
 | `target` | Selected target name | None; unavailable for a direct entry without a target |
 | `engine` | Final engine key, including target/CLI overrides | None |
 | `git.commit` | Complete HEAD commit hash | Positive decimal prefix length, e.g. `8` or `12` |
+| `git.dirty` | `true` or `false` for changes under the project root | None. Can be a condition |
+| `git.commitTime` | HEAD committer timestamp as `20060102T150405` | Time presets or `go:LAYOUT` |
 | `date` | `2006-01-02` | Time presets or `go:LAYOUT` |
 | `time` | `15-04-05` | Time presets or `go:LAYOUT` |
 | `datetime` | `20060102T150405` | Time presets or `go:LAYOUT` |
 
-Hash prefixes have exactly the requested length, at most the complete hash length. They are display labels and do not promise uniqueness. Git is queried from the resolved project root using Git itself, including worktrees and detached HEADs. A missing Git executable, non-repository root, or repository without a commit is an error only when `git.commit` is referenced. HEAD identifies a commit; uncommitted edits are not represented by that hash.
+## Conditional names
 
-All three time variables share one captured instant and time zone. An explicit format overrides the variable's default:
+Use `{condition ? whenTrue | whenFalse}`. The condition must be a boolean variable. Each branch accepts a double-quoted string or one variable with its own optional format. For example, this command uses the current naming time and adds `-d` when the project has uncommitted changes. A clean project uses the commit time and no suffix.
+
+```sh
+latexmk name render main.tex --name-timezone UTC \
+  --template '{entry.stem}-{git.dirty ? datetime:compact | git.commitTime:compact}{git.dirty ? "-d" | ""}.pdf'
+```
+
+For a commit made at 09:30 UTC on 7 May 2026, a clean checkout produces `main-20260507T093000.pdf`. Editing a source file and rendering again at 11:15 UTC that day produces `main-20260507T111500-d.pdf`. The same template works with `--pdf-template`. It changes the exported filename only. It does not set the TeX clock or PDF metadata.
+
+- `{git.dirty ? "-draft" | "-final"}` selects between two strings. Use `""` for an empty branch.
+- `{git.dirty ? "draft" | git.commit:8}` mixes text with a formatted variable.
+- `{git.dirty ? datetime:go:15:04:05 | git.commitTime:date}` keeps the colons in a custom layout. Use this example for text preview. Colons are invalid in output filenames.
+
+The parser checks both branches for valid syntax. Only the selected branch looks up variables, applies formats and runs filename checks. Whitespace around `?` and `|` is optional. Double-quoted strings preserve spaces, may contain `?` and `|`, and use Go escapes such as `\"` and `\\`. A bare branch reserves `?` and `|` for the conditional. Do not wrap branch variables in braces. Nested expressions, comparisons, function calls and implicit conversions from strings to booleans are unsupported.
+
+## Git state
+
+Git runs in the resolved project root, including worktrees and detached HEADs. A Git variable requires an installed Git executable and a repository with a commit. Templates without Git variables work outside a repository. Hash prefixes have exactly the requested length up to the complete hash length and may collide. Only `git.dirty` requests working-tree status.
+
+`git.dirty` counts staged and unstaged changes, conflicts and untracked files that Git does not ignore. Changes outside the project root do not count. Git ignore rules apply independently of upload selection. An untracked figure or lock file can therefore mark a project dirty even if the upload manifest omits it.
+
+The CLI excludes its untracked cache, live state, staging files and resource lock guard. It also excludes untracked PDF and ZIP exports whose paths, sizes and checksums still match [export history](#retention-and-generated-files). An edited export counts as a change. Tracked changes always count. Add other generated artifacts, including ordinary downloads, to `.gitignore` if they should stay out of Git status. Ignoring a dedicated export directory also avoids rechecking large archives on every build.
+
+## Time formats
+
+`date`, `time` and `datetime` share one captured instant. `git.commitTime` reads the committer timestamp of the captured commit, which can differ from its author timestamp. All four use the configured naming time zone. A format overrides the variable's default.
 
 | Preset               | Go layout                             |
 | -------------------- | ------------------------------------- |
@@ -44,7 +71,7 @@ Custom formats require `go:`, for example `{datetime:go:2006-01-02_15-04-05}`. T
 
 Use `compact` or hyphens for filename timestamps. RFC3339 includes colons and therefore fails output-name validation. `name render` still previews the unchanged RFC3339 text because it does not write a path.
 
-Unknown/unavailable variables, invalid formats, unbalanced braces and empty explicit format specifiers are errors. Template sources and rendered results are each limited to 64 KiB. Rendering performs no HTML escaping or shell evaluation.
+Unbalanced braces and empty explicit format specifiers are syntax errors. Resolving an unknown or unavailable variable or applying an invalid format fails the render. Template sources and rendered results are each limited to 64 KiB. Rendering performs no HTML escaping or shell evaluation.
 
 ## Output filename policy
 
@@ -72,12 +99,14 @@ PDF paths must additionally remain inside the project root; existing symlink/non
   "targets": {
     "paper": {
       "entry": "main.tex",
-      "pdfTemplate": "output/pdf/{target}-{datetime:compact}-{git.commit:8}.pdf",
+      "pdfTemplate": "output/pdf/{target}-{git.commit:8}{git.dirty ? \"-d\" | \"\"}.pdf",
       "pdfRetention": { "keepLast": 3 }
     }
   }
 }
 ```
+
+In JSON, escape the double quotes around branch strings as `\"`. This form also avoids shell quoting issues on Windows PowerShell.
 
 `pdfTemplate` can also be declared at the top level as the default for targets and direct-entry compilation. A target's `pdf` or `pdfTemplate` overrides that default. Declaring both fields on the same target is invalid. `--pdf-template` overrides the configured PDF destination and can also contain an ordinary literal path. PDF exports must remain inside the resolved project root, have a `.pdf` extension, and satisfy the existing symlink and checksum checks. They are written only after successful compilation. Detach cannot use template exports or bounded PDF retention because it does not download results.
 
@@ -92,7 +121,7 @@ PDF paths must additionally remain inside the project root; existing symlink/non
 | `invocation` (default) | Freeze the naming time and lazily captured Git values for the CLI invocation. Rebuilds and automatic session reconnects reuse the name. Target iteration shares the invocation time; Git values are cached per project root. |
 | `build` | Capture a new naming context for each build/realtime revision. A retry of a submitted revision retains its original name. Export uses the completed revision's captured name even if newer input is pending. |
 
-Invocation-scoped Git values describe the HEAD first observed for that invocation. Choose `build` when the filename should reflect later commits. Naming time is captured before building, not when the result finishes downloading. Settings reloads retain invocation state; changing the template or time zone can still change its rendered destination.
+Each project root retains the first observed commit and the first requested dirty status for the invocation. If HEAD moves before the first status check, rendering fails to avoid mixing two revisions. Choose `build` to reflect later edits or commits on the next build. A Git change alone does not schedule a build. Naming time is captured before building. Settings reloads retain invocation state, though a different template or time zone can change the destination.
 
 Realtime no-op reconciliations do not capture another build context. A pending revision owns a temporary output-name reservation until it is published, rejected, superseded or the session closes. Successful publication reloads managed history, so pruned paths do not accumulate in memory. Selection also reloads completed export history from other CLI invocations.
 

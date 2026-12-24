@@ -3,6 +3,7 @@
 package exporthistory
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -84,32 +85,62 @@ func save(root *safefs.Root, name string, m manifest) error {
 // Paths reads all recorded export paths, without creating state. The atomic
 // manifests can be read while another process is publishing an export.
 func Paths(projectRoot string) ([]string, error) {
+	var paths []string
+	err := visitFiles(projectRoot, func(_ *safefs.Root, file File) {
+		paths = append(paths, filepath.Join(projectRoot, filepath.FromSlash(file.Path)))
+	})
+	return paths, err
+}
+
+// AllUnchanged checks only the untracked candidates reported by Git. A path
+// alone is not proof of ownership: edits and replacements must count as dirty.
+func AllUnchanged(ctx context.Context, projectRoot string, names []string) (bool, error) {
+	pending := make(map[string]bool, len(names))
+	for _, name := range names {
+		pending[name] = true
+	}
+	err := visitFiles(projectRoot, func(root *safefs.Root, file File) {
+		if !pending[file.Path] || ctx.Err() != nil {
+			return
+		}
+		input, err := root.OpenRegular(file.Path)
+		if err != nil {
+			return
+		}
+		err = safefs.CopyVerified(io.Discard, safefs.WithContext(ctx, input), file.Size, strings.ToLower(file.SHA256))
+		if errors.Join(err, input.Close()) == nil {
+			delete(pending, file.Path)
+		}
+	})
+	return len(pending) == 0, errors.Join(err, ctx.Err())
+}
+
+func visitFiles(projectRoot string, visit func(*safefs.Root, File)) error {
 	root, err := safefs.Open(projectRoot)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = root.Close() }()
 	entries, err := root.ReadDir(directory)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var paths []string
 	for _, entry := range entries {
 		if !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
 		m, err := read(root, directory+"/"+entry.Name())
 		if err != nil {
-			return nil, fmt.Errorf("read export history: %w", err)
+			return fmt.Errorf("read export history: %w", err)
 		}
 		for _, file := range m.Files {
-			paths = append(paths, filepath.Join(projectRoot, filepath.FromSlash(file.Path)))
+			visit(root, file)
 		}
 	}
-	return paths, nil
+	return nil
 }
 
 // Publish serializes publication and history updates across processes. write

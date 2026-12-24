@@ -46,7 +46,9 @@ Preserve configured engine, output and auxiliary policies unless the user asks t
 
 ### Output naming
 
-Literal target `pdf` paths stay literal. Use top-level or target `pdfTemplate`, or `--pdf-template`, for `{variable[:format]}` expansion; a target cannot declare both `pdf` and `pdfTemplate`. Variables include `entry.stem`, `project`, `target`, `engine`, `git.commit`, `date`, `time` and `datetime`. Git accepts a positive hash-prefix length; time accepts presets such as `compact` or an explicit `go:LAYOUT`.
+Literal target `pdf` paths stay literal. Use top-level or target `pdfTemplate`, or `--pdf-template`, for `{variable[:format]}` expansion; a target cannot declare both `pdf` and `pdfTemplate`. Variables include `entry.stem`, `project`, `target`, `engine`, `git.commit`, `date`, `time` and `datetime`. `git.commit` accepts a positive hash-prefix length. Time variables accept presets such as `compact` or an explicit `go:LAYOUT`.
+
+CLI 0.5.2 or newer supports `{git.dirty ? "-d" | ""}` for a suffix and `{git.dirty ? datetime:compact | git.commitTime:compact}` for the current naming time on a dirty tree or the HEAD committer time on a clean one. Each branch is a double-quoted string or one optionally formatted variable. Preserve the quotes when passing arguments. Git values require a repository with a commit. They affect the exported name only.
 
 ```sh
 "$LATEXMK_CLI" name render --target theory \

@@ -8,7 +8,7 @@ latexmk pack --target paper --output paper.zip
 latexmk pack --mode arxiv --target paper --output paper-arxiv.zip
 latexmk pack --mode default --verify --engine pdflatex main.tex
 latexmk pack --mode arxiv --dry-run --json main.tex
-latexmk pack main.tex --output-template 'release/{entry.stem}-{date}-{git.commit:8}.zip'
+latexmk pack main.tex --output-template 'release/{entry.stem}-{git.commit:8}{git.dirty ? "-d" | ""}.zip'
 latexmk pack --publication arxiv --explain --json
 latexmk pack --publication arxiv --verify-in arxiv-tl2025-r1
 ```
@@ -24,6 +24,8 @@ Preservation applies only to the captured POSIX `rwxrwxrwx` bits of project sour
 The JSON plan reports the requested `preservePermissions` setting and each included member's octal `fileMode`, `permissionPolicy` (`preserved` or `normalized`) and `permissionReason`. The final member digest binds the effective modes as well as paths and contents. Two sources with identical bytes but conflicting effective modes cannot silently occupy the same archive path. arXiv mode uses the same source-file policy; this option neither grants execution privileges to the remote compiler nor proves that an external publication service preserves ZIP metadata. Verification still compiles the package bytes under the server's existing normalized file-permission policy.
 
 ## Default mode
+
+The Git example appends `-d` when the project has uncommitted changes. A previous untracked template ZIP with matching export history and content leaves the project clean. See [Git state](NAMING.md#git-state) for which files count.
 
 `--output-template` renders an explicit [naming template](NAMING.md) and is mutually exclusive with literal `--output`. Template ZIPs inside the project record export history so subsequent packages exclude older generated ZIPs too. This may create `.latexmk-cache/exports/`, including in offline mode, but does not create a local project ID. Target PDF templates and retention do not apply to pack. Dry-run validates the rendered destination and creates neither the ZIP nor export history.
 

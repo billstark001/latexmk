@@ -3,10 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -27,12 +24,12 @@ import (
 type nameInvocation struct {
 	at      time.Time
 	now     func() time.Time
-	git     map[string]string
+	git     map[string]gitSnapshot
 	outputs map[string]*generatedPaths
 }
 
 func newNameInvocation() *nameInvocation {
-	return &nameInvocation{at: time.Now(), now: time.Now, git: make(map[string]string),
+	return &nameInvocation{at: time.Now(), now: time.Now, git: make(map[string]gitSnapshot),
 		outputs: make(map[string]*generatedPaths)}
 }
 
@@ -156,9 +153,11 @@ func retentionCount(retention *config.PDFRetention) *int {
 	return retention.KeepLast
 }
 
-func templateValues(ctx context.Context, t *naming.Template, opts compileOptions) (naming.Values, error) {
+func renderTemplate(
+	ctx context.Context, t *naming.Template, opts compileOptions, check func(string) error,
+) (string, error) {
 	if opts.invocation == nil {
-		return nil, errors.New("naming invocation is not initialized")
+		return "", errors.New("naming invocation is not initialized")
 	}
 	at := opts.invocation.at
 	if opts.nameScope == "build" {
@@ -169,7 +168,7 @@ func templateValues(ctx context.Context, t *naming.Template, opts compileOptions
 		var err error
 		location, err = time.LoadLocation(opts.nameTimeZone)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 	}
 	at = at.In(location)
@@ -184,78 +183,32 @@ func templateValues(ctx context.Context, t *naming.Template, opts compileOptions
 	if opts.target != "" {
 		values["target"] = naming.String(opts.target)
 	}
-	for _, name := range t.Variables() {
-		if name != "git.commit" {
-			if _, ok := values[name]; !ok {
-				return nil, fmt.Errorf("template variable %q is unavailable", name)
-			}
-			continue
-		}
-		commit := opts.invocation.git[opts.projectRoot]
-		if commit == "" || opts.nameScope == "build" {
-			operation, cancel := context.WithTimeout(ctx, 2*time.Second)
-			command := exec.CommandContext(operation, "git", "-C", opts.projectRoot, "rev-parse", "--verify", "HEAD")
-			output := &gitNameOutput{}
-			command.Stdout, command.Stderr = output, io.Discard
-			err := command.Run()
-			cancel()
-			if err != nil {
-				return nil, fmt.Errorf("read git.commit (Git and a repository with a commit are required): %w", err)
-			}
-			commit = strings.TrimSpace(output.String())
-			if _, err := naming.Hash(commit).Format(""); err != nil {
-				return nil, err
-			}
-			if opts.nameScope != "build" {
-				opts.invocation.git[opts.projectRoot] = commit
-			}
-		}
-		values[name] = naming.Hash(commit)
+	var git gitSnapshot
+	if opts.nameScope != "build" {
+		git = opts.invocation.git[opts.projectRoot]
 	}
-	return values, nil
-}
-
-type gitNameOutput struct{ strings.Builder }
-
-func (w *gitNameOutput) Write(p []byte) (int, error) {
-	if w.Len()+len(p) > 256 {
-		return 0, errors.New("git HEAD output is too large")
+	result, err := t.RenderFunc(func(name string) (naming.Value, error) {
+		switch name {
+		case "git.commit", "git.commitTime", "git.dirty":
+			return git.value(ctx, opts, name, location)
+		default:
+			return values[name], nil
+		}
+	}, check)
+	if err == nil && opts.nameScope != "build" && git.commit != "" {
+		opts.invocation.git[opts.projectRoot] = git
 	}
-	return w.Builder.Write(p)
+	return result, err
 }
 
 func renderName(ctx context.Context, t *naming.Template, opts compileOptions) (string, error) {
-	values, err := templateValues(ctx, t, opts)
-	if err != nil {
-		return "", err
-	}
-	return t.Render(values)
-}
-
-type filenameValue struct{ naming.Value }
-
-func (v filenameValue) Format(spec string) (string, error) {
-	value, err := v.Value.Format(spec)
-	if err != nil {
-		return "", err
-	}
-	if err := safefs.ValidateNamePart(value); err != nil {
-		return "", err
-	}
-	return value, nil
+	return renderTemplate(ctx, t, opts, nil)
 }
 
 // Output templates insert filename fragments; directory separators belong in
 // literal template text. Plain name.render deliberately keeps arbitrary text.
 func renderOutputName(ctx context.Context, t *naming.Template, opts compileOptions) (string, error) {
-	values, err := templateValues(ctx, t, opts)
-	if err != nil {
-		return "", err
-	}
-	for name, value := range values {
-		values[name] = filenameValue{value}
-	}
-	return t.Render(values)
+	return renderTemplate(ctx, t, opts, safefs.ValidateNamePart)
 }
 
 func pdfDestination(root, destination string) (string, error) {
