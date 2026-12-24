@@ -16,11 +16,7 @@ import (
 )
 
 func (s *Server) resourceService(c *gin.Context) bool {
-	if s.environments == nil {
-		writeError(c, http.StatusServiceUnavailable, "resource environments are unavailable")
-		return false
-	}
-	return true
+	return !writePolicyError(c, s.cfg.ResourceAccess(s.environments != nil).Environments.Err())
 }
 func (s *Server) listEnvironments(c *gin.Context) {
 	if !s.resourceService(c) {
@@ -168,6 +164,9 @@ func (s *Server) exportEnvironmentBlob(c *gin.Context) {
 	c.DataFromReader(http.StatusOK, metadata.Size, "application/octet-stream", file, nil)
 }
 func (s *Server) resourceError(c *gin.Context, err error) {
+	if writePolicyError(c, err) {
+		return
+	}
 	status := http.StatusBadRequest
 	message := boundedResourceText(err.Error(), 512)
 	var failure *model.AcquisitionError

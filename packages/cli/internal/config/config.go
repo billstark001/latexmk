@@ -244,6 +244,12 @@ func load(start string, envOverride *string) (Resolved, error) {
 	if cfg.ResourceCache.Acquisition == "" {
 		cfg.ResourceCache.Acquisition = "auto"
 	}
+	if value := get("LATEXMK_CLI_RESOURCE_CACHE_STORAGE"); value != "" {
+		cfg.ResourceCache.Storage = value
+	}
+	if cfg.ResourceCache.Storage == "" {
+		cfg.ResourceCache.Storage = "persistent"
+	}
 	if err := cfg.ResourceCache.Validate(); err != nil {
 		return Resolved{}, err
 	}

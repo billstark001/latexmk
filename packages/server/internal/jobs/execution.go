@@ -44,10 +44,10 @@ func (m *Manager) execute(ctx context.Context, rec record, workspace *compile.Wo
 	// Closing a session cannot cause its job to fall back to a native runner.
 	isolated := cfg.RunnerImage != ""
 	if isolated {
-		if rec.Job.SessionID == "" {
-			return m.executePortableIsolated(ctx, rec, workspace, cfg, inputs)
+		if rec.Job.SessionID != "" {
+			return m.executeIsolated(ctx, rec, workspace, cfg, inputs)
 		}
-		return m.executeIsolated(ctx, rec, workspace, cfg, inputs)
+		return m.executePortableIsolated(ctx, rec, workspace, cfg, inputs)
 	}
 	runner := m.runner
 	if lease != nil {
@@ -101,10 +101,17 @@ func (m *Manager) executeIsolated(
 	e := execution{stamps: make(map[string]int64)}
 	m.admissionMu.Lock()
 	s := m.sessions[rec.Job.SessionID]
-	reuse := s != nil && s.state.Workspace == "reuse"
-	e.sessionCheckpoint = reuse
+	if s == nil {
+		m.admissionMu.Unlock()
+		return execution{output: failedOutput(rec, ErrSessionNotFound)}
+	}
+	if s.state.Workspace == "fresh" {
+		m.admissionMu.Unlock()
+		return m.executePortableIsolated(ctx, rec, workspace, cfg, inputs)
+	}
+	e.sessionCheckpoint = true
 	cachePath := ""
-	if s != nil && s.state.Workspace == "reuse" && !rec.Request.Force && time.Now().Before(s.cacheExpires) &&
+	if !rec.Request.Force && time.Now().Before(s.cacheExpires) &&
 		project.CompatibleCacheInputs(s.cacheInputs, rec.Snapshot.Files) {
 		cachePath = s.cachePath
 	}
@@ -125,9 +132,7 @@ func (m *Manager) executeIsolated(
 		info.Status = "bypass"
 		info.Reason = "forced clean compile"
 	}
-	if reuse {
-		e.cache = &info
-	}
+	e.cache = &info
 	m.runIsolated(ctx, rec, workspace, &e, cachePath, cfg, inputs)
 	return e
 }

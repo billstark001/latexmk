@@ -28,7 +28,7 @@ Supported `LATEXMK_*` settings and variables explicitly named by a value source 
 
 ## Public package archive cache
 
-The CLI stores public TeX Live archives outside the project using the OS user cache: `~/Library/Caches/latexmk/resources/v1` on macOS, `$XDG_CACHE_HOME/latexmk/resources/v1` (normally `~/.cache/...`) on Linux, and `%LocalAppData%\\latexmk\\resources\\v1` on Windows. Its initial published-archive budget is 512 MiB. No local TeX installation is required.
+By default, the CLI stores public TeX Live archives outside the project in the OS user cache. The locations are `~/Library/Caches/latexmk/resources/v1` on macOS, `$XDG_CACHE_HOME/latexmk/resources/v1` (normally `~/.cache/...`) on Linux, and `%LocalAppData%\\latexmk\\resources\\v1` on Windows. Its initial published-archive budget is 512 MiB. No local TeX installation is required.
 
 On Windows the project and the cache can be on different drives or UNC shares. A project on `D:` can use the default cache on `C:` without a `--resource-cache-dir` override. A custom cache inside a project is excluded from uploads. The cache cannot be the project root or an ancestor of it.
 
@@ -39,14 +39,26 @@ Set machine preferences in user JSON:
   "resourceCache": {
     "directory": "/absolute/cache/location",
     "maxBytes": 536870912,
-    "acquisition": "auto"
+    "acquisition": "auto",
+    "storage": "persistent"
   }
 }
 ```
 
 `directory` must be absolute. Omit it for the platform default; omit `maxBytes` or use zero in JSON for the default. Explicit positive limits cannot exceed 1 TiB. User and project JSON merge these fields individually; process/dotenv `LATEXMK_CLI_RESOURCE_CACHE_DIR` and `LATEXMK_CLI_RESOURCE_CACHE_BYTES` override them, then `--resource-cache-dir DIR` and `--resource-cache-bytes N` take final precedence. Environment and CLI byte limits are positive decimal integers, without unit suffixes. These names are distinct from the server's `LATEXMK_RESOURCE_CACHE_DIR`.
 
-`acquisition` accepts `auto` (default), `client`, or `server`. `auto` first obtains missing public archives through the local cache/mirrors; if local downloading or cache storage fails, it warns and lets the server prepare the same locked environment. `client` requires client acquisition to succeed and rejects older servers that cannot accept needed package archives. `server` skips the archive manifest and client cache and uses server preparation directly. Invalid configuration or manifests, cancellation/deadlines, and archive upload failures remain errors in every mode. `LATEXMK_RESOURCE_ACQUISITION` overrides JSON; `--resource-acquisition MODE` overrides both. These transport choices do not change the resource lock or environment digest.
+Choose where to acquire public archives independently from where the client stores them.
+
+- `acquisition` accepts `auto` (default), `client` or `server`. In `auto`, the CLI negotiates missing archives when the server accepts client uploads. After a local download or storage failure, it warns and tries server preparation if the server permits downloads. `client` requires client acquisition and upload support for needed archives. `server` delegates preparation to the server, which can still use verified local archives when server downloads are disabled. Set `LATEXMK_RESOURCE_ACQUISITION` or `--resource-acquisition MODE` to override JSON.
+- `storage` accepts `persistent` (default) or `temporary`. Temporary acquisition skips shared archive reads and writes. It streams each attempt to a private file in the OS temporary directory, bounded by the smaller of the server's per-archive limit and `maxBytes`. It checks the locked SHA-512 digest before upload and removes the file after upload or on failure or cancellation. Set `LATEXMK_CLI_RESOURCE_CACHE_STORAGE` or `--resource-cache-storage MODE` to override JSON. Explicit `cache resources info` and `cache resources prune` commands still target the persistent cache.
+
+For example, fetch a configured target's packages without retaining archives on this client.
+
+```sh
+latexmk resources fetch --target paper --resource-acquisition client --resource-cache-storage temporary
+```
+
+Invalid configuration or manifests, cancellation, deadlines and archive upload failures remain errors. CLI flags take precedence over environment and dotenv settings. These client preferences leave the resource lock identity and server policy unchanged. An `existing` deployment checks an authorized, ready environment against the full request and, when a local lock matches, its digest. This requires no client archive transfer. Unmanaged projects can use the controller runtime without creating an empty environment when preparation is unavailable.
 
 The directory cannot equal or contain the project root. A selected cache directory inside a project is hard-excluded from ordinary source selection, explicit file-resource capture and source packing, independent of Git filtering. Absolute machine paths are not written to resource locks. The default location requires no additional project `.gitignore` rules. Existing `.latexmk-cache/` project identity/history remains separate; `latexmk cache ignore --local` writes cache and resource-lock guard rules to Git's local `info/exclude`, leaving the shared `.gitignore` unchanged.
 
@@ -65,6 +77,17 @@ Ordinary `watch` / `--watch` and `--realtime` share the same timing configuratio
 `interval` controls selected-file polling. `debounce` waits for a quiet save burst; zero disables that wait. `maxWait` bounds the wait during continuous edits and can be shorter than `debounce`. Interval and maxWait must be positive Go durations. The values above are the defaults; maxWait is independent of debounce. `watch` must be an object; `null`, empty duration strings and negative durations are rejected. Omit individual fields to inherit them.
 
 User/project JSON merges these fields individually. `LATEXMK_WATCH_INTERVAL`, `LATEXMK_WATCH_DEBOUNCE`, and `LATEXMK_WATCH_MAX_WAIT` override JSON through the usual dotenv/process precedence. `--watch-interval`, `--watch-debounce`, and `--watch-max-wait` take final precedence. These settings do not enable either mode; select the mode explicitly on the command line.
+
+### Realtime workspace selection
+
+`--workspace fresh|reuse` applies only to `--realtime`. Without this flag, `--server-cache reuse` requests a full checkpoint and other auxiliary policies select a fresh workspace. Specify the workspace explicitly to select portable reuse in a realtime session.
+
+```sh
+latexmk --target paper --realtime --workspace fresh --server-cache reuse
+latexmk --target paper --realtime --workspace reuse --server-cache reuse
+```
+
+The first command uses portable auxiliary files on native or isolated runtimes. The second requires an isolated runtime with checkpoint support. A checkpoint always requires `auxiliary.server` set to `reuse` through configuration or a CLI flag. Ordinary jobs use portable auxiliary files with `--server-cache reuse`. Check [realtime capabilities](REALTIME.md) before selecting a mode.
 
 ## Declaring value sources
 

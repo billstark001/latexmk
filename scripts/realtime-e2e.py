@@ -259,6 +259,23 @@ def main():
             raise AssertionError("legacy native compile route is enabled on the Docker controller")
         except urllib.error.HTTPError as failure:
             assert failure.code == 404
+        # Fresh sessions use exactly the ordinary portable cache, without
+        # creating an isolated full-session checkpoint or sharing it by mistake.
+        flags = api("GET", "/v1/meta")["capabilities"]["reuse"]
+        assert flags["portable"]["state"] == flags["checkpoint"]["state"] == "enabled", flags
+        fresh = api("POST", "/v1/sessions", dict(creation, workspace="fresh", idempotencyKey=secrets.token_hex(16)))
+        fresh_path = "/v1/sessions/" + fresh["id"]
+        try:
+            plan = upload(ordinary_files)
+            job = completed(api("POST", fresh_path + "/revisions",
+                                {"uploadId": plan["uploadId"], "baseRevision": 0, "idempotencyKey": secrets.token_hex(16)}))
+            assert job["status"] == "succeeded", job
+            cache = job["result"]["compileCache"]
+            assert cache["status"] == "hit" and cache["restoredFiles"] > 0 and cache["storedFiles"] > 0, job
+            bundle(job, fresh["id"])
+        finally:
+            api("DELETE", fresh_path)
+        print("PASS fresh isolated sessions restore and save portable auxiliaries", flush=True)
         print("PASS ordinary jobs stay isolated and reuse portable auxiliaries", flush=True)
 
         with tempfile.TemporaryDirectory(prefix="latexmk-live-cli-e2e-") as temp:

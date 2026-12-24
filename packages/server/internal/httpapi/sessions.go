@@ -24,11 +24,7 @@ func (s *Server) createSession(c *gin.Context) {
 	principal, _ := auth.FromContext(c.Request.Context())
 	session, err := s.jobs.CreateSession(c.Request.Context(), principal.ID, req)
 	if err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, jobs.ErrSessionCapacity) {
-			status = http.StatusTooManyRequests
-		}
-		writeError(c, status, err.Error())
+		writeAdmissionError(c, http.StatusBadRequest, err)
 		return
 	}
 	c.Header("Location", "/v1/sessions/"+session.ID)
@@ -58,7 +54,7 @@ func (s *Server) renewSession(c *gin.Context) {
 	principal, _ := auth.FromContext(c.Request.Context())
 	session, err := s.jobs.RenewSession(c.Request.Context(), principal.ID, c.Param("id"))
 	if err != nil {
-		writeError(c, http.StatusNotFound, err.Error())
+		writeAdmissionError(c, http.StatusNotFound, err)
 		return
 	}
 	c.JSON(http.StatusOK, session)
@@ -74,16 +70,13 @@ func (s *Server) submitRevision(c *gin.Context) {
 	job, err := s.jobs.SubmitRevision(c.Request.Context(), principal.ID, c.Param("id"), req)
 	if err != nil {
 		status := http.StatusBadRequest
-		if errors.Is(err, jobs.ErrQueueCapacity) || errors.Is(err, jobs.ErrRevisionRate) {
-			status = http.StatusTooManyRequests
-		}
 		if errors.Is(err, jobs.ErrSessionNotFound) {
 			status = http.StatusNotFound
 		}
 		if errors.Is(err, jobs.ErrRevisionConflict) {
 			status = http.StatusConflict
 		}
-		writeError(c, status, err.Error())
+		writeAdmissionError(c, status, err)
 		return
 	}
 	c.Header("Location", "/v1/jobs/"+job.ID)
@@ -111,7 +104,7 @@ func (s *Server) sessionEvents(c *gin.Context) {
 		if errors.Is(err, jobs.ErrSessionCapacity) {
 			status = http.StatusTooManyRequests
 		}
-		writeError(c, status, err.Error())
+		writeAdmissionError(c, status, err)
 		return
 	}
 	defer release()

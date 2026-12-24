@@ -21,6 +21,16 @@ const reloadLiveSettings = -20
 
 var errLiveSettingsChanged = errors.New("realtime settings changed")
 
+func (opts compileOptions) realtimeWorkspace() string {
+	if opts.workspace != "" {
+		return opts.workspace
+	}
+	if opts.auxiliary.Server == "reuse" {
+		return "reuse"
+	}
+	return "fresh"
+}
+
 func runLive(c *client.Client, request protocol.CompileRequest, opts compileOptions) (code int) {
 	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -40,18 +50,12 @@ func runLive(c *client.Client, request protocol.CompileRequest, opts compileOpti
 	if err != nil {
 		return fail(err)
 	}
-	if !meta.Capabilities.RealtimeSessions {
-		return fail(&client.CapabilityError{Capability: "realtime sessions"})
-	}
-	if err := c.ValidateRealtimeRequest(request, meta); err != nil {
+	mode := opts.realtimeWorkspace()
+	if err := c.ValidateRealtimeRequest(request, mode, meta); err != nil {
 		return fail(err)
 	}
 	request.RecordInputs = meta.Capabilities.DependencyInputs
 	request.DetectMissingFiles = meta.Capabilities.NeedsFiles && (c.UploadMode == "" || c.UploadMode == "auto")
-	mode := "fresh"
-	if request.Auxiliary.Server == "reuse" {
-		mode = "reuse"
-	}
 	observation := observeLive(ctx, c, request, opts, cancel, timing)
 	creationKey, err := liveIdempotencyKey()
 	if err != nil {
@@ -480,6 +484,12 @@ func liveIdempotencyKey() (string, error) {
 
 func permanentLiveError(err error) bool {
 	var failure *client.HTTPError
-	return errors.As(err, &failure) &&
-		(failure.StatusCode == http.StatusUnauthorized || failure.StatusCode == http.StatusForbidden || failure.StatusCode == http.StatusBadRequest)
+	if !errors.As(err, &failure) {
+		return false
+	}
+	if failure.Retryable != nil {
+		return !*failure.Retryable
+	}
+	return failure.StatusCode == http.StatusUnauthorized || failure.StatusCode == http.StatusForbidden ||
+		failure.StatusCode == http.StatusBadRequest
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	projectarchive "github.com/billstark001/latexmk/packages/cli/internal/archive"
@@ -62,6 +63,49 @@ func validateAuxiliaryCapability(req protocol.CompileRequest, meta protocol.Meta
 		return &CapabilityError{Capability: "auxiliary retention policy"}
 	}
 	return nil
+}
+
+// Controller-only metadata can describe a different engine set and shell
+// policy. Enforce those fields only with effective runtime discovery.
+func validateRuntime(req protocol.CompileRequest, caps protocol.Capabilities, isolated bool) error {
+	if caps.Baseline != "" && req.Engine != "" && !slices.Contains(caps.Engines, req.Engine) {
+		return &protocol.Availability{State: "disabled", Code: "engine_disabled",
+			Message: fmt.Sprintf("engine %q is not enabled", req.Engine)}
+	}
+	if req.ShellEscape && isolated {
+		return &protocol.Availability{State: "unsupported", Code: "shell_escape_unsupported",
+			Message: "isolated compilation does not allow shell escape"}
+	}
+	if caps.Baseline != "" && req.ShellEscape && !caps.ShellEscapeAllowed {
+		return &protocol.Availability{State: "disabled", Code: "shell_escape_disabled",
+			Message: "shell escape is disabled by server policy"}
+	}
+	return nil
+}
+
+// ValidateCompileRequest checks ordinary jobs before any snapshot or resource upload.
+func ValidateCompileRequest(req protocol.CompileRequest, meta protocol.Metadata) error {
+	if err := validateResourceCapability(req, meta); err != nil {
+		return err
+	}
+	if req.Auxiliary.Server == "reuse" {
+		if reuse := meta.Capabilities.Reuse; reuse != nil {
+			if err := reuse.Portable.Err(); err != nil {
+				return err
+			}
+		}
+		if !meta.Capabilities.CompileCache || !meta.Capabilities.QueuedJobs || !meta.Capabilities.IncrementalUpload {
+			return &CapabilityError{Capability: "server compile cache"}
+		}
+	}
+	if err := validateAuxiliaryCapability(req, meta); err != nil {
+		return err
+	}
+	return validateRuntime(
+		req,
+		meta.Capabilities,
+		meta.Capabilities.Baseline != "" && meta.Capabilities.IsolatedWorkspaces,
+	)
 }
 
 func storeReturnedArtifact(

@@ -37,12 +37,20 @@ func preparePackageArchives(
 	if mode == "" {
 		mode = "auto"
 	}
-	if mode == "client" && !meta.Capabilities.ResourceArchiveUploads && len(environment.Packages) > 0 &&
-		!environment.Ready {
-		return &client.CapabilityError{Capability: "client package archive acquisition"}
+	if mode == "server" || len(environment.Packages) == 0 || environment.Ready {
+		return nil
 	}
-	if mode == "server" || !meta.Capabilities.ResourceArchiveUploads || len(environment.Packages) == 0 ||
-		environment.Ready {
+	access := meta.Capabilities.Resources
+	if access != nil && access.ArchiveUploads.State != "enabled" {
+		if mode == "client" {
+			return access.ArchiveUploads.Err()
+		}
+		return nil
+	}
+	if !meta.Capabilities.ResourceArchiveUploads {
+		if mode == "client" {
+			return &client.CapabilityError{Capability: "client package archive acquisition"}
+		}
 		return nil
 	}
 	manifest, err := c.PackageArchives(ctx, environment)
@@ -51,7 +59,7 @@ func preparePackageArchives(
 	}
 	clientFailure := func(err error, pkg resources.Package) error {
 		failure := resources.AsAcquisitionError(err, "resource_storage_failed", "archive-cache", "cache", pkg)
-		if mode == "auto" && ctx.Err() == nil {
+		if mode == "auto" && ctx.Err() == nil && (access == nil || access.ArchiveDownloads.State == "enabled") {
 			switch failure.Code {
 			case "resource_upstream_network", "resource_upstream_http", "resource_upstream_format",
 				"resource_upstream_tls", "resource_archive_checksum", "resource_storage_failed",
@@ -78,21 +86,27 @@ func preparePackageArchives(
 		if item.Present {
 			continue
 		}
-		if cache == nil {
-			settings := opts.resourceCache
-			settings.Directory, err = resourcecache.Directory(settings.Directory, opts.projectRoot)
-			if err != nil {
-				return err
-			}
-			cache, err = resourcecache.Open(settings)
-			if err != nil {
-				return clientFailure(err, item.Package)
-			}
-		}
-		archive, err := cache.Acquire(ctx, resources.ArchiveFetchOptions{
+		fetch := resources.ArchiveFetchOptions{
 			Client: transport, Repository: environment.Baseline.Repository,
 			Package: item.Package, Policy: manifest.Sources, MaxBytes: item.MaxBytes,
-		})
+		}
+		var archive *resourcecache.Archive
+		if opts.resourceCache.Storage == "temporary" {
+			archive, err = opts.resourceCache.AcquireTemporary(ctx, fetch)
+		} else {
+			if cache == nil {
+				settings := opts.resourceCache
+				settings.Directory, err = resourcecache.Directory(settings.Directory, opts.projectRoot)
+				if err != nil {
+					return err
+				}
+				cache, err = resourcecache.Open(settings)
+				if err != nil {
+					return clientFailure(err, item.Package)
+				}
+			}
+			archive, err = cache.Acquire(ctx, fetch)
+		}
 		if err != nil {
 			return clientFailure(err, item.Package)
 		}

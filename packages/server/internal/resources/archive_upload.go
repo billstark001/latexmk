@@ -24,6 +24,9 @@ var (
 // PackageArchives exposes transport policy and cache availability without
 // modifying the environment manifest or accepting client-provided package plans.
 func (m *Manager) PackageArchives(ctx context.Context, owner, digest string) (model.PackageArchives, error) {
+	if err := m.cfg.ResourceAccess(true).ArchiveUploads.Err(); err != nil {
+		return model.PackageArchives{}, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, m.cfg.ResourcePrepareTimeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -113,6 +116,9 @@ func (m *Manager) PutPackageArchive(
 	expectedSize int64,
 	input io.Reader,
 ) error {
+	if err := m.cfg.ResourceAccess(true).ArchiveUploads.Err(); err != nil {
+		return err
+	}
 	if !validArchiveChecksum(checksum) {
 		return ErrNotFound
 	}

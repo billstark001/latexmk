@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/billstark001/latexmk/packages/server/internal/compile"
@@ -69,6 +70,7 @@ type Manager struct {
 
 	mu                 sync.Mutex
 	admissionMu        sync.Mutex
+	drainDeadline      atomic.Pointer[time.Time]
 	jobs               map[string]record
 	jobHistory         map[string][]string
 	queued             int
@@ -256,6 +258,10 @@ func (m *Manager) Enqueue(
 	// operation. Without this guard a burst can observe the same remaining slot
 	// and exceed MaxQueuedJobs before any worker gets a chance to run.
 	m.admissionMu.Lock()
+	if err := m.Admission().Err(); err != nil {
+		m.admissionMu.Unlock()
+		return protocol.Job{}, err
+	}
 	pending, err := m.pendingCount(ctx)
 	if err != nil {
 		m.admissionMu.Unlock()
@@ -263,7 +269,7 @@ func (m *Manager) Enqueue(
 	}
 	if pending >= m.cfg.MaxQueuedJobs {
 		m.admissionMu.Unlock()
-		return protocol.Job{}, errors.New("compile queue is full")
+		return protocol.Job{}, ErrQueueCapacity
 	}
 	id, err := randomID("job")
 	if err != nil {
@@ -302,7 +308,7 @@ func (m *Manager) Enqueue(
 		// Do not retain a row which cannot ever be scheduled.
 		pinned = false
 		_ = m.cancel(ctx, id, "compile queue is full")
-		return protocol.Job{}, errors.New("compile queue is full")
+		return protocol.Job{}, ErrQueueCapacity
 	}
 }
 
@@ -755,6 +761,11 @@ func (m *Manager) run(ctx context.Context, worker int, id string) {
 	jobCtx, cancelJob := context.WithCancel(ctx)
 	defer cancelJob()
 	m.admissionMu.Lock()
+	if m.drainExpired() {
+		_ = m.cancel(ctx, id, drainMessage)
+		m.admissionMu.Unlock()
+		return
+	}
 	if err := m.validateSessionJobLocked(rec); err != nil {
 		_ = m.cancel(context.WithoutCancel(ctx), id, err.Error())
 		m.admissionMu.Unlock()
@@ -891,7 +902,9 @@ func (m *Manager) finish(
 		rec.Job.Result = &copy
 	}
 	rec.Job.Error = message
-	if resultArchived && result != nil && result.Success {
+	if m.drainExpired() {
+		rec.Job.Status, rec.Job.Error, rec.Job.Result = "cancelled", drainMessage, nil
+	} else if resultArchived && result != nil && result.Success {
 		rec.Job.Status = "succeeded"
 	} else {
 		rec.Job.Status = "failed"

@@ -25,25 +25,29 @@ type doctorReport struct {
 }
 
 type doctorDiagnostics struct {
-	Status   string         `json:"status"`
-	Target   string         `json:"target,omitempty"`
-	Entry    string         `json:"entry,omitempty"`
-	Engine   string         `json:"engine"`
-	Realtime doctorRealtime `json:"realtime"`
+	Status              string                   `json:"status"`
+	Target              string                   `json:"target,omitempty"`
+	Entry               string                   `json:"entry,omitempty"`
+	Engine              string                   `json:"engine"`
+	Realtime            doctorRealtime           `json:"realtime"`
+	ResourceAccess      *protocol.ResourceAccess `json:"resourceAccess,omitempty"`
+	ResourceAcquisition string                   `json:"resourceAcquisition"`
+	ResourceStorage     string                   `json:"resourceStorage"`
 }
 
 type doctorRealtime struct {
-	Requested               bool           `json:"requested"`
-	CachePolicy             string         `json:"cachePolicy"`
-	Workspace               string         `json:"workspace"`
-	Supported               bool           `json:"supported"`
-	Enabled                 bool           `json:"enabled"`
-	Server                  doctorServer   `json:"server"`
-	Baseline                doctorBaseline `json:"baseline"`
-	LockState               string         `json:"lockState"`
-	ResourceContentsChecked bool           `json:"resourceContentsChecked"`
-	Reasons                 []doctorReason `json:"reasons"`
-	Actions                 []string       `json:"actions"`
+	Requested               bool                        `json:"requested"`
+	CachePolicy             string                      `json:"cachePolicy"`
+	Workspace               string                      `json:"workspace"`
+	Supported               bool                        `json:"supported"`
+	Enabled                 bool                        `json:"enabled"`
+	Server                  doctorServer                `json:"server"`
+	Reuse                   *protocol.ReuseCapabilities `json:"reuse,omitempty"`
+	Baseline                doctorBaseline              `json:"baseline"`
+	LockState               string                      `json:"lockState"`
+	ResourceContentsChecked bool                        `json:"resourceContentsChecked"`
+	Reasons                 []doctorReason              `json:"reasons"`
+	Actions                 []string                    `json:"actions"`
 }
 
 type doctorServer struct {
@@ -62,9 +66,11 @@ type doctorBaseline struct {
 }
 
 type doctorReason struct {
-	Code     string `json:"code"`
-	Message  string `json:"message"`
-	Blocking bool   `json:"blocking"`
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	Blocking  bool   `json:"blocking"`
+	State     string `json:"state,omitempty"`
+	Retryable bool   `json:"retryable,omitempty"`
 }
 
 func runDoctor(args []string) int {
@@ -125,10 +131,10 @@ func runDoctor(args []string) int {
 	}
 	var inventory client.EnvironmentInventory
 	var inventoryErr error
-	if meta.Capabilities.ResourceEnvironments {
+	if meta.Capabilities.ResourceEnvironments && (needsResourceEnvironment(opts) || bindDefaultEnvironment(meta)) {
 		inventory, inventoryErr = connected.Baselines(ctx)
 	}
-	diagnostics := diagnoseRealtime(opts, meta, inventory, inventoryErr)
+	diagnostics := diagnoseRealtime(ctx, connected, opts, meta, inventory, inventoryErr)
 	report := doctorReport{Metadata: meta, Doctor: diagnostics}
 	if opts.jsonOutput {
 		if err := json.NewEncoder(os.Stdout).Encode(report); err != nil {
@@ -217,16 +223,19 @@ func doctorPhysicalPath(name string) (string, error) {
 }
 
 func diagnoseRealtime(
+	ctx context.Context,
+	connected *client.Client,
 	opts compileOptions,
 	meta protocol.Metadata,
 	inventory client.EnvironmentInventory,
 	inventoryErr error,
 ) doctorDiagnostics {
-	result := doctorDiagnostics{Status: "healthy", Target: opts.target, Entry: opts.entry, Engine: opts.engine}
+	result := doctorDiagnostics{Status: "healthy", Target: opts.target, Entry: opts.entry, Engine: opts.engine,
+		ResourceAcquisition: opts.resourceCache.Acquisition, ResourceStorage: opts.resourceCache.Storage}
 	realtime := doctorRealtime{
 		Requested:   opts.realtime,
 		CachePolicy: opts.auxiliary.Server,
-		Workspace:   "fresh",
+		Workspace:   opts.realtimeWorkspace(),
 		LockState:   "not-used",
 		Server: doctorServer{
 			Realtime:               meta.Capabilities.RealtimeSessions,
@@ -240,9 +249,6 @@ func diagnoseRealtime(
 	if realtime.CachePolicy == "" {
 		realtime.CachePolicy = "none"
 	}
-	if realtime.CachePolicy == "reuse" {
-		realtime.Workspace = "reuse"
-	}
 	add := func(code, message string, blocking bool) {
 		realtime.Reasons = append(realtime.Reasons, doctorReason{Code: code, Message: message, Blocking: blocking})
 	}
@@ -254,18 +260,38 @@ func diagnoseRealtime(
 	baseline, baselineView, lockState, selectionReasons := doctorSelectedBaseline(opts, meta, inventory, inventoryErr)
 	realtime.Baseline, realtime.LockState = baselineView, lockState
 	realtime.Reasons = append(realtime.Reasons, selectionReasons...)
-	if !meta.Capabilities.RealtimeSessions {
+	probe := *connected
+	if baseline != nil {
+		effective, err := selectRuntime(ctx, &probe, meta, *baseline)
+		if err != nil {
+			add("baseline-capabilities-unavailable", "Could not inspect the selected baseline: "+err.Error(), true)
+			action("Check the selected baseline with latexmk meta --environment " + strconv.Quote(baseline.ID) + ".")
+			result.Status, result.Realtime = "attention", realtime
+			return result
+		}
+		meta = effective
+	}
+	result.ResourceAccess = meta.Capabilities.Resources
+	realtime.Reuse = meta.Capabilities.Reuse
+	if !meta.Capabilities.RealtimeSessions && realtime.Reuse == nil {
 		add("sessions-disabled", "The server does not enable realtime sessions.", true)
 		action("Enable LATEXMK_MAX_REALTIME_SESSIONS with a positive value on the server.")
 	}
-	if !meta.Capabilities.CompileCache {
+	if !meta.Capabilities.CompileCache && realtime.Reuse == nil {
 		add("compile-cache-disabled", "The server does not enable reusable compile state.", true)
 		action("Enable positive LATEXMK_COMPILE_CACHE_RETENTION and LATEXMK_MAX_COMPILE_CACHE_BYTES on the server.")
 	}
+	// Without an explicit workspace, report what enabling --server-cache reuse
+	// would select. With --workspace fresh, diagnose portable reuse instead.
+	probeMode := "reuse"
+	if opts.workspace == "fresh" {
+		probeMode = "fresh"
+	}
 	baselineKnown := baselineView.State == "available" || baselineView.State == "server-metadata"
 	realtime.Supported = meta.Capabilities.RealtimeSessions && meta.Capabilities.CompileCache && baselineKnown &&
-		baselineView.Isolated
+		(probeMode == "fresh" || baselineView.Isolated)
 	if meta.Capabilities.ResourceEnvironments &&
+		(meta.Capabilities.Admission == nil || meta.Capabilities.Admission.State == "enabled") &&
 		(!meta.Capabilities.QueuedJobs || !meta.Capabilities.IncrementalUpload) {
 		realtime.Supported = false
 		add(
@@ -275,15 +301,15 @@ func diagnoseRealtime(
 		)
 		action("Upgrade the server to support queued jobs and incremental uploads for resource environments.")
 	}
-	if baselineKnown && !baselineView.Isolated {
-		add(
-			"baseline-not-isolated",
-			"The selected runtime has no isolated runner image; it supports only fresh realtime workspaces.",
-			true,
-		)
-		action(
-			"Configure a digest-pinned LATEXMK_RUNNER_IMAGE and a server with Docker access, or select a registered image baseline with --environment ID.",
-		)
+	if baselineKnown && !baselineView.Isolated && probeMode == "reuse" {
+		if realtime.Reuse == nil {
+			add("baseline-not-isolated", "The selected runtime has no isolated runner image for checkpoints.", true)
+		}
+		if realtime.Reuse != nil && realtime.Reuse.Portable.State == "enabled" {
+			action("Use --realtime --workspace fresh --server-cache reuse for portable auxiliary reuse.")
+		} else {
+			action("Select a registered image baseline with --environment ID to use a full checkpoint.")
+		}
 	}
 	if !opts.realtime {
 		add("realtime-not-selected", "This configuration does not select --realtime.", false)
@@ -294,9 +320,6 @@ func diagnoseRealtime(
 			"auxiliary.server is "+realtime.CachePolicy+"; realtime workspace mode is fresh.",
 			false,
 		)
-	}
-	if !opts.realtime || realtime.CachePolicy != "reuse" {
-		action(doctorReuseCommand(opts))
 	}
 	if len(opts.resourceIDs) > 0 {
 		add(
@@ -309,28 +332,44 @@ func diagnoseRealtime(
 	if baseline != nil {
 		engines = baseline.Engines
 	}
-	if baselineKnown && !slices.Contains(engines, opts.engine) {
+	if baselineKnown && meta.Capabilities.Baseline == "" && !slices.Contains(engines, opts.engine) {
 		realtime.Supported = false
 		add("engine-unavailable", "The selected runtime does not enable engine "+opts.engine+".", true)
 		action("Select an engine listed by the chosen runtime, or another target/environment.")
 	}
-	probe := &client.Client{}
-	if baseline != nil {
-		probe.SetBaseline(*baseline)
-	}
 	request := requestFromOptions(opts)
 	request.Auxiliary.Server = "reuse"
-	if err := probe.ValidateRealtimeRequest(request, meta); err != nil {
-		// Infrastructure blockers above carry specific setup guidance. Remaining
-		// request policy failures include shell escape and unsupported retention TTL.
-		if baselineKnown && baselineView.Isolated && meta.Capabilities.CompileCache {
+	if err := probe.ValidateRealtimeRequest(request, probeMode, meta); err != nil {
+		var decision *protocol.Availability
+		if errors.As(err, &decision) {
+			realtime.Supported = false
+			realtime.Reasons = append(realtime.Reasons, doctorReason{Code: decision.Code, Message: decision.Message,
+				Blocking: true, State: decision.State, Retryable: decision.Retryable})
+			switch decision.Code {
+			case "engine_disabled":
+				action("Select an engine listed by the chosen runtime, or another target/environment.")
+			case "shell_escape_disabled", "shell_escape_unsupported":
+				action("Use --no-shell-escape.")
+			}
+		} else if probeMode == "fresh" && realtime.Reuse == nil {
+			realtime.Supported = false
+			add("portable-reuse-unadvertised", "The server does not advertise fresh workspace auxiliary reuse.", true)
+		} else if realtime.Supported {
 			add("request-policy", err.Error(), true)
 			action("Use --no-shell-escape and remove unsupported auxiliary retention options.")
 		}
 	}
 	if needsResourceEnvironment(opts) && !meta.Capabilities.ResourceEnvironments {
 		realtime.Supported = false
-		add("resources-unsupported", "The server cannot resolve the selected resource/environment configuration.", true)
+		if access := meta.Capabilities.Resources; access != nil {
+			add(access.Environments.Code, access.Environments.Message, true)
+		} else {
+			add(
+				"resources-unsupported",
+				"The server cannot resolve the selected resource/environment configuration.",
+				true,
+			)
+		}
 	}
 	blocked := false
 	for _, reason := range realtime.Reasons {
@@ -339,6 +378,8 @@ func diagnoseRealtime(
 	realtime.Enabled = opts.realtime && realtime.CachePolicy == "reuse" && realtime.Supported && !blocked
 	if blocked {
 		result.Status = "attention"
+	} else if !realtime.Enabled {
+		action(doctorReuseCommand(opts))
 	}
 	if !baselineKnown {
 		action(
@@ -356,6 +397,9 @@ func diagnoseRealtime(
 
 func doctorReuseCommand(opts compileOptions) string {
 	command := "Run: latexmk --realtime --server-cache reuse"
+	if opts.workspace == "fresh" {
+		command += " --workspace fresh"
+	}
 	if opts.target != "" {
 		command += " --target " + strconv.Quote(opts.target)
 	} else if opts.entry != "" {
@@ -376,12 +420,13 @@ func doctorSelectedBaseline(
 	blocked := func(code, message string) {
 		reasons = append(reasons, doctorReason{Code: code, Message: message, Blocking: true})
 	}
-	if !meta.Capabilities.ResourceEnvironments {
+	if !meta.Capabilities.ResourceEnvironments || (!needsResourceEnvironment(opts) && !bindDefaultEnvironment(meta)) {
 		if needsResourceEnvironment(opts) {
 			blocked("baseline-unavailable", "The server does not publish resource baseline inventory.")
 			return nil, view, lockState, reasons
 		}
 		view.Source, view.State, view.Isolated = "server-metadata", "server-metadata", meta.Capabilities.IsolatedWorkspaces
+		view.ID = meta.Capabilities.Baseline
 		return nil, view, lockState, reasons
 	}
 	if inventoryErr != nil {
@@ -488,6 +533,11 @@ func doctorLockMatches(opts compileOptions, plan resources.LockedPlan) (bool, er
 
 func printDoctor(result doctorDiagnostics) {
 	realtime := result.Realtime
+	terminalPrintf("client archive acquisition: %s (storage=%s)\n", result.ResourceAcquisition, result.ResourceStorage)
+	if reuse := realtime.Reuse; reuse != nil {
+		terminalPrintf("selected baseline portable reuse: %s, checkpoints: %s\n",
+			reuse.Portable.State, reuse.Checkpoint.State)
+	}
 	terminalPrintf("realtime target: %s (engine=%s)\n", result.Target, result.Engine)
 	terminalPrintf(
 		"realtime requested: %t\nserver cache policy: %s\nselected workspace: %s\n",
@@ -503,6 +553,14 @@ func printDoctor(result doctorDiagnostics) {
 		realtime.Baseline.State,
 		realtime.LockState,
 	)
+	if reuse := realtime.Reuse; reuse != nil {
+		terminalPrintf("selected runtime: realtime=%s, portable=%s, checkpoint=%s\n",
+			reuse.Realtime.State, reuse.Portable.State, reuse.Checkpoint.State)
+	}
+	if access := result.ResourceAccess; access != nil {
+		terminalPrintf("selected resources: mode=%s, index=%s, acquisition=%s, storage=%s\n",
+			access.Policy.Mode, access.PackageIndex.State, result.ResourceAcquisition, result.ResourceStorage)
+	}
 	for _, reason := range realtime.Reasons {
 		terminalPrintln(reason.Code + ": " + reason.Message)
 	}

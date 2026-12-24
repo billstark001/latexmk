@@ -21,7 +21,7 @@ The supplied low-cost resource presets are:
 | `lightsail-tokyo`    | 3 GiB named volume   | 1 compiler, 12 queued jobs, seven-day cache retention         |
 | `railway`            | 512 MiB named volume | 1 compiler, 5 queued jobs, 72-hour cache retention            |
 
-Use `--profile full` for the full TeX Live image. The bundler writes `.env.example`, `compose.yaml`, and `latexmk-deploy.json`; replace all secret placeholders. `--external-database` connects to an already provisioned private PostgreSQL service rather than adding another database container.
+Use `--profile full` for the full TeX Live image. The bundler writes `.env.example`, `compose.yaml`, `deployment-plan.json` and `latexmk-deploy.json`. For Compose, copy the example to `.env` and replace all secret placeholders. `--external-database` selects an already provisioned private PostgreSQL service.
 
 Build the runtime once before building an application image:
 
@@ -37,9 +37,9 @@ node packages/deploy/dist/index.js bundle \
   --profile slim \
   --auth token \
   --out dist/paas-slim \
-  --tag registry.example.edu/latexmk:0.5.2 \
+  --tag registry.example.edu/latexmk:0.6.0 \
   --build \
-  --save dist/latexmk-0.5.2.tar
+  --save dist/latexmk-0.6.0.tar
 ```
 
 For production, publish the runtime and pass its immutable reference as `--runtime-image registry/name@sha256:...` when bundling the application. Server-only builds no longer install TeX. See the [deployment guide](../packages/deploy/README.md) for the two CI paths, fixed TeX snapshots, and external build caches.
@@ -47,6 +47,48 @@ For production, publish the runtime and pass its immutable reference as `--runti
 Application bundles embed an ordered TeX Live archive source policy. The generated defaults try UIB, TUNA and USTC; repeat `--texlive-archive-mirror HTTPS_BASE` to replace that list in the requested order. Every downloaded archive must match the already resolved revision and SHA-512. Archive mirrors are independent of the authoritative fixed snapshot index and do not upgrade dependencies.
 
 New runtimes also retain a complete, hashed remote snapshot index separately from their installed-package inventory, allowing cold resource resolution without another index download. To capture an administrator-supplied same-snapshot export, pass `--texlive-package-index FILE` and `--texlive-package-index-sha256 HASH` to either bundle mode. The generated policy and imported artifacts are copied into the image, not just written to `.env.example`. `LATEXMK_TEXLIVE_SOURCES_FILE` selects an administrator override. See [ordered package sources and trusted indexes](../packages/deploy/README.md#ordered-package-archive-sources) for validation, inheritance and runtime-bootstrap limits.
+
+## Plan an image-only deployment
+
+Preview the application's settings before creating a bundle. This example lets clients upload verified archives, requires a local pinned index and prevents the server from downloading package archives.
+
+```sh
+node packages/deploy/dist/index.js plan \
+  --profile slim --preset railway --platform linux/amd64 \
+  --auth postgres --database postgres --external-database \
+  --resource-mode prepare --resource-archive-uploads true \
+  --resource-archive-downloads false --require-pinned-index true \
+  --shutdown-timeout 30s
+```
+
+`plan` prints deterministic JSON. It reads the runtime lock and validates any explicitly imported index locally. It makes no provider requests, runs no builds and writes no files. For the same settings, `bundle` writes the same JSON to `deployment-plan.json`. The plan describes the requested configuration. Confirm the settings of a running deployment through `GET /v1/meta`.
+
+An image-only service on Railway or another provider does not read `.env.example` or Compose. Apply these steps to the service.
+
+1. Check `image.environment` for the runtime defaults, including the port, image profile, engines and source policy file. The platform may supply its own `PORT`. Changing the image profile, pinned runtime or embedded sources requires rebuilding the relevant image. An operator can also mount a trusted policy file and select it with `LATEXMK_TEXLIVE_SOURCES_FILE` at startup.
+2. Apply `provider.variables` to reproduce the bundle's server settings. These values override image defaults. For example, an explicit `--engines` belongs in the service variables. Empty entries for the registry file and CORS can stay unset unless you use those features. Preserve any operator-managed overrides and mount any referenced files. Use `provider.provenance` to distinguish flags, presets and defaults. The server reads these settings at startup, so restart after changes.
+3. Supply `provider.secretVariables` through the provider's secret store. The plan lists names only. Token mode needs `LATEXMK_API_TOKEN`. PostgreSQL mode needs `DATABASE_URL` and `LATEXMK_BOOTSTRAP_TOKEN`, with a separately provisioned database. The application image includes no database sidecar.
+4. Reproduce `provider.mounts` and the memory, process and security settings in `provider`. The service needs writable, executable `/tmp` for workspaces and Biber. Persistent presets expect `/var/lib/latexmk` writable by UID/GID 10001, including the independently budgeted `environments` subdirectory. The state budgets in the table above do not allocate storage. Size the volume for both budgets and temporary growth. The serverless preset loses state when its instance is replaced.
+5. Set the termination grace period to at least `provider.stopGracePeriod`. Compose uses this value automatically. It rounds the server's drain deadline up to whole seconds and allows another five seconds for exit. Increase the grace period too if you override `LATEXMK_SHUTDOWN_TIMEOUT`.
+
+## Startup policy and limits
+
+| Bundler option | Server variable | Default | Effect |
+| --- | --- | --- | --- |
+| `--resource-mode` | `LATEXMK_RESOURCE_MODE` | `prepare` | Choose `prepare`, `existing` or `disabled` |
+| `--resource-archive-uploads` | `LATEXMK_RESOURCE_ARCHIVE_UPLOADS` | `true` | Permit authorized client package archive uploads |
+| `--resource-archive-downloads` | `LATEXMK_RESOURCE_ARCHIVE_DOWNLOADS` | `true` | Permit server package archive downloads |
+| `--require-pinned-index` | `LATEXMK_REQUIRE_PINNED_INDEX` | `false` | Require a verified local index for package resolution |
+| `--max-realtime-sessions` | `LATEXMK_MAX_REALTIME_SESSIONS` | `16` | Set to `0` to disable realtime |
+| `--max-compile-cache-bytes` | `LATEXMK_MAX_COMPILE_CACHE_BYTES` | `16MiB` | Set to `0` to disable server compiler cache reuse |
+| `--compile-cache-retention` | `LATEXMK_COMPILE_CACHE_RETENTION` | `24h` | Positive retention duration |
+| `--shutdown-timeout` | `LATEXMK_SHUTDOWN_TIMEOUT` | `15s` | Positive drain deadline |
+
+`prepare` allows new environments. Its upload and download switches are independent. With server downloads disabled, verified cached and permitted client-uploaded archives still work. Set `--require-pinned-index true` as well to prevent remote package index resolution. A required index must be present in the deployed image or supplied by the operator. Client archive storage belongs to the CLI and is configured separately.
+
+To switch to `existing`, first prepare the environments, retain the same storage and ownership configuration, then restart. Authorized callers can reuse ready environments. Re-preparing a ready environment is a no-op. `disabled` turns off resource environments. Both modes block new provisioning regardless of the archive flags. Changing mode does not erase existing data. Normal retention still applies. A fresh instance with an empty cache has nothing to reuse.
+
+Resource byte and count limits must stay positive in every mode. The resource cache and owner budgets must each cover at least one environment. Realtime and compiler cache limits are shared across baselines. Controller defaults alone do not determine whether a selected runner can restore a full workspace. Check [realtime capabilities](REALTIME.md) for the selected baseline.
 
 ## Server modes
 

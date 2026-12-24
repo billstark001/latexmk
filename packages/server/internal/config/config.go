@@ -20,6 +20,7 @@ import (
 )
 
 type Config struct {
+	ResourcePolicy                protocol.ResourcePolicy
 	ResourceCacheDir              string
 	ResourceRegistryFile          string
 	ResourceInventoryDir          string

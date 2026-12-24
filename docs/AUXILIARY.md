@@ -40,7 +40,7 @@ latexmk remote clean --scope cache
 
 ## Server reuse
 
-The following describes portable auxiliary reuse for one-shot compilation and ordinary watch jobs. Realtime `reuse` restores a full checkpoint in a new isolated worker instead; see [realtime workspaces](REALTIME.md#fresh-and-reusable-workspaces).
+Portable auxiliary reuse applies to one-shot compilation, ordinary watch jobs and `--realtime --workspace fresh --server-cache reuse` on both native and isolated runners. Use `--workspace reuse` with `--server-cache reuse` for an isolated full-session checkpoint. See [realtime workspaces](REALTIME.md#fresh-and-reusable-workspaces).
 
 For realtime setup, run `latexmk doctor --realtime --server-cache reuse --target NAME --json`. It explains the selected baseline, cache policy and blockers without preparing resources or starting a session. See [reuse configuration and diagnosis](REALTIME.md#configure-and-diagnose-reuse); local auxiliary retention alone does not enable realtime reuse.
 

@@ -13,6 +13,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -104,14 +105,16 @@ def main():
         environment.update({
             "PATH": str(binaries) + os.pathsep + environment.get("PATH", ""),
             "HOME": str(root / "home"), "XDG_CONFIG_HOME": str(root / "home/config"),
-            "PORT": str(port), "LATEXMK_AUTH_MODE": "none", "LATEXMK_ENGINES": "xelatex",
+            "PORT": str(port), "LATEXMK_SHUTDOWN_TIMEOUT": "1s", "LATEXMK_AUTH_MODE": "none", "LATEXMK_ENGINES": "xelatex",
             "LATEXMK_STATE_DIR": str(root / "state"), "LATEXMK_TEMP_DIR": str(root),
             "LATEXMK_RUNTIME_INVENTORY_DIR": str(inventory),
             "LATEXMK_MAX_CONCURRENT_COMPILES": "1", "LATEXMK_COMPILE_TIMEOUT": "10s",
         })
         with (root / "server.log").open("w+") as log:
-            process = subprocess.Popen([str(server)], env=environment, stdout=log, stderr=log)
-            try:
+            def start(**policy):
+                return subprocess.Popen([str(server)], env={**environment, **policy}, stdout=log, stderr=log)
+
+            def wait_until_ready():
                 for _ in range(100):
                     if process.poll() is not None:
                         log.seek(0)
@@ -123,6 +126,10 @@ def main():
                         time.sleep(0.05)
                 else:
                     raise RuntimeError("server did not become ready")
+
+            process = start()
+            try:
+                wait_until_ready()
                 command = [str(cli)]
                 run(command + ["resources", "lock", "--json"], project, environment)
                 ready = json_data(run(command + ["resources", "fetch", "--json"], project, environment))
@@ -131,7 +138,38 @@ def main():
                 assert first["success"] and first["environmentDigest"] == ready["digest"]
                 second = json_data(run(command + ["--frozen-lockfile", "--json"], project, environment))
                 assert second["compileCache"]["status"] == "hit", second
+                lock = project / ".latexmk-resources.lock.json"
+                original = lock.read_bytes()
+                process.terminate()
+                # The listener stays open during drain, even with no running job.
+                for _ in range(100):
+                    try:
+                        with urllib.request.urlopen(base + "/readyz", timeout=1):
+                            time.sleep(0.01)
+                    except urllib.error.HTTPError as error:
+                        assert error.code == 503 and json.load(error)["code"] == "server_draining"
+                        break
+                else:
+                    raise AssertionError("shutdown did not stop admission")
+                with urllib.request.urlopen(base + "/v1/environments/" + ready["digest"], timeout=1) as response:
+                    assert json.load(response)["ready"]
+                assert process.wait(timeout=5) == 0
+
+                process = start(LATEXMK_RESOURCE_MODE="existing", LATEXMK_REQUIRE_PINNED_INDEX="true",
+                                LATEXMK_RESOURCE_ARCHIVE_DOWNLOADS="false", LATEXMK_RESOURCE_ARCHIVE_UPLOADS="false")
+                wait_until_ready()
+                existing = json_data(run(command + ["--frozen-lockfile", "--resource-cache-storage", "temporary",
+                                                    "--json"], project, environment))
+                assert existing["success"] and existing["environmentDigest"] == ready["digest"], existing
+                assert existing["compileCache"]["status"] == "hit" and lock.read_bytes() == original
                 (project / "assets/body/Body.otf").write_bytes(b"font-v2")
+                run(command + ["--json"], project, environment, succeeds=False)
+                assert lock.read_bytes() == original
+                process.terminate()
+                assert process.wait(timeout=5) == 0
+                process = start()
+                wait_until_ready()
+
                 run(command + ["--frozen-lockfile", "--json"], project, environment, succeeds=False)
                 changed = json_data(run(command + ["--json"], project, environment))
                 assert changed["environmentDigest"] != first["environmentDigest"]
@@ -147,6 +185,7 @@ def main():
                 run(command + ["pack", "--publication", "missing-font", "--json"], project, environment, succeeds=False)
                 assert (project / "keep.zip").read_bytes() == b"previous package"
                 print(json.dumps({"resourceProtocol": "passed", "warmCache": "passed",
+                                  "existingOnlyRestart": "passed", "drain": "passed",
                                   "fontInvalidation": "passed", "bundleAndLicense": "passed",
                                   "omittedFontCannotBorrowWorkingEnvironment": "passed",
                                   "compiler": "deterministic fixture", "temporaryFiles": "removed"}))

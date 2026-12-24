@@ -259,6 +259,10 @@ func (m *Manager) DefaultID() string { return m.defaultID }
 // Resolve freezes package revisions and resource manifests before hashing the
 // environment. Knowing another owner's content digest never grants blob access.
 func (m *Manager) Resolve(ctx context.Context, owner string, request model.ResolveRequest) (model.Environment, error) {
+	policy := m.cfg.ResourceAccess(true)
+	if err := policy.Environments.Err(); err != nil {
+		return model.Environment{}, err
+	}
 	if owner == "" {
 		return model.Environment{}, ErrNotFound
 	}
@@ -290,6 +294,9 @@ func (m *Manager) Resolve(ctx context.Context, owner string, request model.Resol
 	}
 	if err = validateProvided(baseline, request.Provided); err != nil {
 		return model.Environment{}, err
+	}
+	if request.Digest != "" || policy.Preparation.Err() != nil {
+		return m.resolveExisting(ctx, owner, baseline, request)
 	}
 	var total int64
 	count := 0
@@ -440,10 +447,12 @@ func (m *Manager) resolvePackages(
 	if !remote {
 		return nil, nil
 	}
-	if baseline.Image != m.cfg.RunnerImage {
-		return nil, errors.New(
-			"additional TeX Live packages require the controller runtime; alternate baselines may use their installed packages only",
-		)
+	indexAccess := m.ResourceAccess(baseline).PackageIndex
+	if err := indexAccess.Err(); err != nil {
+		if indexAccess.Code == "resource_index_invalid" {
+			return nil, model.AsAcquisitionError(err, indexAccess.Code, "metadata-read", "binding", model.Package{})
+		}
+		return nil, err
 	}
 	select {
 	case m.prepares <- struct{}{}:
@@ -515,6 +524,9 @@ func (m *Manager) Authorize(owner, digest string) error {
 func (m *Manager) releaseRef(rec *record) { m.mu.Lock(); defer m.mu.Unlock(); rec.refs-- }
 
 func (m *Manager) authorizeLocked(owner, digest string) (*record, *ownerAccess, error) {
+	if err := m.cfg.ResourceAccess(true).Environments.Err(); err != nil {
+		return nil, nil, err
+	}
 	if owner == "" || !model.ValidDigest(digest) {
 		return nil, nil, ErrNotFound
 	}
@@ -524,6 +536,10 @@ func (m *Manager) authorizeLocked(owner, digest string) (*record, *ownerAccess, 
 	}
 	access := rec.Owners[ownerKey(owner)]
 	if access == nil {
+		return nil, nil, ErrNotFound
+	}
+	baseline, ok := m.baselines[access.Environment.Baseline.ID]
+	if !ok || baseline.Digest != access.Environment.Baseline.Digest {
 		return nil, nil, ErrNotFound
 	}
 	for _, resource := range append(slices.Clone(access.Environment.Resources), access.Environment.Provided...) {
@@ -583,6 +599,9 @@ func (m *Manager) hasBlob(file model.File) bool {
 }
 
 func (m *Manager) PutBlob(ctx context.Context, owner, digest, sha string, input io.Reader) error {
+	if err := m.cfg.ResourceAccess(true).Preparation.Err(); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	rec, access, err := m.authorizeLocked(owner, digest)
 	if err != nil {
@@ -856,6 +875,11 @@ func (m *Manager) Start(ctx context.Context) {
 }
 
 func (m *Manager) Sweep(now time.Time) error {
+	// A deployment that cannot replace a prepared environment must not age
+	// out its trees, owner proofs, or verified archives while it is offline.
+	if m.cfg.ResourceAccess(true).Preparation.Err() != nil {
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for digest, rec := range m.records {

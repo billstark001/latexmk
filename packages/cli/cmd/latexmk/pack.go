@@ -322,7 +322,7 @@ func runPack(args []string) int {
 	}
 	managedEnvironment := len(resourceCapture.Resources) != 0 || packing.verifyIn != "" || opts.environment != "" ||
 		packing.publication != ""
-	if connected != nil && (managedEnvironment || (view.RequiresBuild && meta.Capabilities.ResourceEnvironments)) {
+	if connected != nil && (managedEnvironment || (view.RequiresBuild && bindDefaultEnvironment(meta))) {
 		if managedEnvironment {
 			finalEnvironment, err = resolveResourceEnvironment(prepareCtx, connected, opts, meta, resourceCapture,
 				publicationPlanKey(packing, opts), finalRequest, resourcePrepare)
@@ -342,6 +342,12 @@ func runPack(args []string) int {
 		}
 		if len(finalEnvironment.Resources) != 0 {
 			return fail(errors.New("publication verification environment unexpectedly injects resources"))
+		}
+		if view.RequiresBuild {
+			meta, err = selectRuntime(prepareCtx, connected, meta, finalEnvironment.Baseline)
+			if err != nil {
+				return fail(err)
+			}
 		}
 		request.EnvironmentDigest = finalEnvironment.Digest
 		view.Verification.EnvironmentID = finalEnvironment.Baseline.ID

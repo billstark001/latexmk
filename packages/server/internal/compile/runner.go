@@ -85,9 +85,14 @@ func ValidateRequest(cfg config.Config, req protocol.CompileRequest) error {
 		req.Auxiliary.Server != "retain" {
 		return errors.New("auxiliary.server must be none, retain, or reuse")
 	}
-	if req.Auxiliary.Server == "reuse" &&
-		(req.ProtocolVersion != protocol.Version || cfg.CompileCacheRetention <= 0 || cfg.MaxCompileCacheBytes <= 0) {
-		return errors.New("server compile cache is not enabled for this request")
+	if req.Auxiliary.Server == "reuse" {
+		if req.ProtocolVersion != protocol.Version {
+			return &protocol.Availability{State: "unsupported", Code: "reuse_protocol_unsupported",
+				Message: "server compile cache requires the queued protocol"}
+		}
+		if err := cfg.Reuse().Portable.Err(); err != nil {
+			return err
+		}
 	}
 	if req.ProtocolVersion != 1 && req.ProtocolVersion != protocol.Version {
 		return fmt.Errorf("unsupported protocol version %d", req.ProtocolVersion)
@@ -96,7 +101,11 @@ func ValidateRequest(cfg config.Config, req protocol.CompileRequest) error {
 		return err
 	}
 	if !cfg.EngineAllowed(req.Engine) {
-		return fmt.Errorf("engine %q is not enabled", req.Engine)
+		return &protocol.Availability{
+			State:   "disabled",
+			Code:    "engine_disabled",
+			Message: fmt.Sprintf("engine %q is not enabled", req.Engine),
+		}
 	}
 	switch req.Interaction {
 	case "batchmode", "nonstopmode", "scrollmode", "errorstopmode":
@@ -104,10 +113,18 @@ func ValidateRequest(cfg config.Config, req protocol.CompileRequest) error {
 		return fmt.Errorf("unsupported interaction mode %q", req.Interaction)
 	}
 	if req.ShellEscape && cfg.RunnerImage != "" {
-		return errors.New("isolated compilation does not allow shell escape")
+		return &protocol.Availability{
+			State:   "unsupported",
+			Code:    "shell_escape_unsupported",
+			Message: "isolated compilation does not allow shell escape",
+		}
 	}
 	if req.ShellEscape && !cfg.AllowShellEscape {
-		return errors.New("shell escape is disabled by server policy")
+		return &protocol.Availability{
+			State:   "disabled",
+			Code:    "shell_escape_disabled",
+			Message: "shell escape is disabled by server policy",
+		}
 	}
 	if req.JobName != "" && !validJobName(req.JobName) {
 		return errors.New("jobName may contain only letters, digits, dot, underscore, and hyphen")

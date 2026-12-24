@@ -249,3 +249,80 @@ func TestRestrictiveLimitDoesNotDeleteValidSharedArchive(t *testing.T) {
 		t.Fatalf("restriction caused re-download: %d", calls.Load())
 	}
 }
+
+func TestTemporaryArchivesAreVerifiedBoundedAndReleased(t *testing.T) {
+	data, pkg := archiveFixture("temporary bytes")
+	temp := t.TempDir()
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(key, temp)
+	}
+	var calls atomic.Int32
+	mirror := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Authorization") != "" {
+			t.Error("unexpected mirror credentials")
+		}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush() // Exercise the streaming limit without Content-Length.
+		_, _ = w.Write(data)
+	}))
+	defer mirror.Close()
+	dir := filepath.Join(t.TempDir(), "shared")
+	opts := resources.ArchiveFetchOptions{Client: mirror.Client(), Package: pkg,
+		Policy: &resources.SourcePolicy{Version: 1, ArchiveMirrors: []string{mirror.URL}}, MaxBytes: int64(len(data))}
+	settings := Settings{Directory: dir, Storage: "temporary", MaxBytes: opts.MaxBytes}
+	checkReleased := func() {
+		t.Helper()
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("temporary mode wrote a persistent cache: %v", err)
+		}
+		if files, err := os.ReadDir(temp); err != nil || len(files) != 0 {
+			t.Fatalf("temporary archive leaked: %v %v", files, err)
+		}
+	}
+	for range 2 {
+		archive, err := settings.AcquireTemporary(t.Context(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(archive.File)
+		if err != nil || string(got) != string(data) || archive.Size != int64(len(data)) {
+			t.Fatalf("temporary archive mismatch: %q %v", got, err)
+		}
+		if err := archive.Close(); err != nil {
+			t.Fatal(err)
+		}
+		checkReleased()
+	}
+	if calls.Load() != 2 {
+		t.Fatal("temporary acquisition reused a cached archive")
+	}
+	for _, tc := range []struct{ name, code string }{
+		{"client-budget", "resource_limit_exceeded"},
+		{"server-limit", "resource_limit_exceeded"},
+		{"checksum", "resource_archive_checksum"},
+		{"cancelled", "resource_cancelled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fetch, config := opts, settings
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			switch tc.name {
+			case "client-budget":
+				config.MaxBytes--
+			case "server-limit":
+				fetch.MaxBytes--
+			case "checksum":
+				_, fetch.Package = archiveFixture("other archive")
+			case "cancelled":
+				cancel()
+			}
+			_, err := config.AcquireTemporary(ctx, fetch)
+			var failure *resources.AcquisitionError
+			if !errors.As(err, &failure) || failure.Code != tc.code {
+				t.Fatalf("want %s, got %v", tc.code, err)
+			}
+			checkReleased()
+		})
+	}
+}

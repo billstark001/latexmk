@@ -129,6 +129,30 @@ A registered baseline may omit `digest`: the server computes it from the complet
 
 Additional TeX Live installation uses the controller's own pinned runtime. An alternate image baseline can use its recorded installed packages and injected file resources; it cannot silently borrow the controller's package installation across images or release years. Publication `provided` assertions must already be satisfied by the selected baseline's inventory.
 
+## Deployment policy
+
+Operators set the following server variables at startup. Restart the server to apply changes. The [deployment guide](DEPLOYMENT.md) covers image-only providers. Resource byte and count limits remain positive. Use policy settings to turn features off.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `LATEXMK_RESOURCE_MODE` | `prepare` | Allow preparation, limit use to `existing` ready environments, or set `disabled` to deny resource environment operations. |
+| `LATEXMK_RESOURCE_ARCHIVE_UPLOADS` | `true` | Allow authenticated clients to negotiate and upload resolved public package archives. This setting leaves private project file uploads under the preparation policy. |
+| `LATEXMK_RESOURCE_ARCHIVE_DOWNLOADS` | `true` | Allow the server to download missing package archives. A verified server cache hit works with downloads disabled. |
+| `LATEXMK_REQUIRE_PINNED_INDEX` | `false` | Require a local, snapshot-bound package index when resolving additional TeX Live packages. Installed packages and existing ready environments need no index. |
+
+To prepare new environments without server requests to package mirrors, use a runtime with a pinned index and set the following variables.
+
+```dotenv
+LATEXMK_RESOURCE_MODE=prepare
+LATEXMK_RESOURCE_ARCHIVE_DOWNLOADS=false
+LATEXMK_RESOURCE_ARCHIVE_UPLOADS=true
+LATEXMK_REQUIRE_PINNED_INDEX=true
+```
+
+Disabling archive downloads alone still allows a remote package **index** lookup when the server has no configured index. Requiring a pinned index prevents that lookup. If both archive transfers are disabled, new preparation can use archives already verified in the server cache. Discovery checks the baseline, policy and local index descriptor without contacting a mirror. Resolution verifies the actual index content and reports any checksum or parsing failure.
+
+In `existing` mode, authorized clients can inspect and use ready environments. Repeating preparation for a ready environment returns immediately without waiting for a preparation slot, reserving space or accessing a package source. The server rejects new preparations and uploads. In `disabled` mode, it also denies environment inspection and use. Both modes suspend the resource retention sweep and preserve the stored grants, trees and verified archives. Restoring `prepare` resumes normal retention, including expiry of old entries.
+
 ## Commands and overrides
 
 ### Package acquisition and client cache
@@ -137,9 +161,22 @@ Snapshot identity and archive transport are separate. The baseline still selects
 
 A new runtime captures a full remote package index from its selected snapshot, independently of its installed-package inventory. Its version 1 descriptor binds repository, release year, local path and expected SHA-256. Explicit trusted-index import is supported by deploy and takes precedence over the runtime descriptor. The server verifies bytes and binding before cold resolution; a rolling mirror's current index cannot stand in for the pinned date. See [deploy index import and runtime bootstrap](../packages/deploy/README.md). An administrator importing an index asserts its provenance; a self-computed hash alone does not prove that it belongs to a historical snapshot.
 
-When `resourceArchiveUploads` is advertised, the CLI's default `auto` acquisition queries a separate package-archive manifest after resolution. It verifies that the manifest contains exactly the locked package identities, obtains missing bytes from its user cache or the ordered mirrors, and uploads only missing archives. A local acquisition/storage failure warns and proceeds to server preparation; invalid manifests/configuration, cancellation and upload failures remain hard errors. Use `resourceCache.acquisition: "client"` or `--resource-acquisition client` to require client acquisition, or `server` to bypass client archive negotiation. Source policy and availability remain outside `Environment`, preserving the existing lock format. A ready environment skips archive negotiation. With an older server lacking this capability, `auto` and `server` use the existing server-side preparation interface and make no new archive requests; explicit `client` mode rejects missing support when archives are needed.
+A ready environment skips archive negotiation. For additional packages, `resourceCache.acquisition` or `--resource-acquisition` selects who obtains the archives.
 
-The CLI cache uses SHA-512 names, verifies every hit, and leases each archive through upload. Failed downloads are discarded before atomic publication. Multiple projects reuse public archives; local fonts/data are not added to a shared persistent cache. Pruning skips leased objects. A stricter caller's limit rejects an oversized object without deleting valid bytes shared by other projects. See [cache locations and controls](CONFIGURATION.md#public-package-archive-cache).
+- `auto` (default) uses client acquisition when the server advertises `resourceArchiveUploads`. The CLI checks that the archive manifest matches the locked packages exactly, then acquires and uploads only missing bytes. If client download or storage fails, the CLI can ask the server to prepare the environment when server archive downloads are permitted. A deployment that explicitly disables downloads receives no such retry. Configuration or manifest errors, cancellation and upload failures remain errors.
+- `client` requires server support and permission for archive uploads when negotiation is needed.
+- `server` skips client archive negotiation. The server can use its verified cache or download missing archives if permitted.
+
+Client storage is independent of both acquisition and server policy. Use `resourceCache.storage`, `LATEXMK_CLI_RESOURCE_CACHE_STORAGE` or `--resource-cache-storage` to select it.
+
+- `persistent` (default) shares public archives across projects. The CLI uses SHA-512 names, verifies each hit, leases each archive through upload and publishes completed downloads atomically. Pruning skips leased objects. A stricter caller's limit rejects an oversized archive without deleting valid bytes used by other projects. Local fonts and data stay out of this cache.
+- `temporary` stages one archive at a time in a private temporary file. The smaller of the CLI byte budget and the server's archive limit applies to each file. The CLI verifies the bytes, removes the file after upload or a failed attempt and leaves the shared cache untouched.
+
+```sh
+latexmk resources fetch --target paper --resource-acquisition client --resource-cache-storage temporary
+```
+
+See [cache locations and controls](CONFIGURATION.md#public-package-archive-cache).
 
 Servers only accept an archive checksum already resolved for the authenticated environment. They enforce byte/cache/concurrency limits, recompute SHA-512, atomically publish verified bytes, and retain their own archive-layout, package-revision and installation checks. Possessing a content hash does not authorize private resources. Client cache and uploaded archives do not activate fonts or replace the target runtime's toolchain.
 
@@ -208,7 +245,9 @@ This is a structural illustration; real digest fields must contain 64 lowercase 
 
 An environment digest covers the baseline fingerprint, resolved resource manifests, logical mounts, requirements and package closure. Ready/missing cache state and export permission labels do not change compiler identity. Publication member digests and export decisions are separate from that identity. Source snapshot IDs continue to describe the ordinary source manifest; jobs and sessions additionally bind `environmentDigest`. Server auxiliary caches, session checkpoints and local recorder hints are separated by the actual environment.
 
-Ordinary projects with no managed resources, requirements, explicit baseline or explicit lock policy still resolve and bind the capable server's exact default environment. This does not create a project resource lock. An explicit `lockFile` or frozen-lock policy opts into the locked `default` plan even for an empty resource set. The environment stays fixed for that watch/realtime invocation; changing watched configuration, local resource contents or the lock rebuilds the session.
+In `existing` mode a matching lock supplies the exact digest alongside the normalized request. The server checks the current baseline and the authenticated owner's ready environment, including the requested resource manifests and export permissions. Without a digest the server accepts only a unique authorized ready match. Re-resolution uses the stored package closure without refreshing the index, registering a new owner or altering permissions. An unknown or unowned digest cannot grant access. Policy and readiness changes leave lock identities unchanged.
+
+For ordinary projects with no managed resources, requirements, explicit baseline or explicit lock policy, the CLI binds the exact default environment when preparation is available. It uses the deployment's ordinary compiler directly when preparation is disabled. Neither case creates a project resource lock. An explicit `lockFile` or frozen-lock policy opts into the locked `default` plan even for an empty resource set. The environment stays fixed for that watch/realtime invocation. Changing watched configuration, local resource contents or the lock rebuilds the session.
 
 The lock does not promise permanent server residency. A later compile may need to re-download public package archives or re-upload local bytes after eviction. Server owner authorization, resource quotas, bounded concurrent preparation and in-use leases are independent of content deduplication. A matching content hash alone does not grant another owner access to private bytes. There is no writable shared `TEXMFHOME` inside untrusted jobs, no per-compile `apt install`, and no arbitrary URL/resource installation hook.
 

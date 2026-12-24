@@ -22,6 +22,24 @@ All notable changes to latexmk are documented in this file. Entries follow the c
 
 ## [Unreleased]
 
+Planned for `0.6.0` across the workspace. See [#8](https://github.com/billstark001/latexmk/issues/8).
+
+### Added
+
+- Set resource preparation, client archive uploads, server archive downloads and pinned-index requirements independently. Use `existing` to reuse authorized ready environments without provisioning, or `disabled` to turn off managed environments.
+- Inspect effective policy and portable versus checkpoint reuse through `meta` and `doctor`. The selected baseline determines engines and isolation. Deployment limits remain shared.
+- Use `--resource-cache-storage temporary` for bounded client acquisition without a persistent archive cache.
+- Preview image settings, provider variables, mounts and restart or rebuild requirements with `latexmk-deploy plan`. Application bundles include the same `deployment-plan.json`.
+
+### Changed
+
+- Drain on SIGTERM or SIGINT. Stop new admissions and revisions while allowing accepted work, lease renewal, reads and cleanup until the drain deadline. Cancel unfinished jobs explicitly at the cutoff.
+- Keep protocol 2 and existing lock identities. Admission errors include machine-readable states, codes and retryability.
+
+### Fixed
+
+- Honor `workspace: "fresh"` with `auxiliary.server: "reuse"` on isolated sessions using the same portable cache as native sessions and ordinary jobs. Choose this combination with `--realtime --workspace fresh --server-cache reuse`. Full workspace checkpoints still require an isolated runner.
+
 ## [0.5.2] - 2026-12-25
 
 This release updates the workspace, CLI, server and deploy packages.

@@ -104,6 +104,12 @@ latexmk name render main.tex \
   --template '{entry.stem}-{git.dirty ? datetime:compact | git.commitTime:compact}{git.dirty ? "-d" | ""}.pdf'
 ```
 
+## Deployment policy and reuse
+
+Run `node packages/deploy/dist/index.js plan --profile slim --preset railway` after building the deploy package to inspect image and provider settings. The [deployment guide](docs/DEPLOYMENT.md#plan-an-image-only-deployment) explains how to restrict provisioning to ready environments or prepare from verified uploads without server archive downloads.
+
+Use `latexmk meta --environment ID` to inspect a registered baseline. For portable realtime reuse, try `latexmk doctor --realtime --workspace fresh --server-cache reuse main.tex`. Full workspace checkpoints require an isolated baseline. See [reuse modes](docs/REALTIME.md#fresh-and-reusable-workspaces).
+
 ## Documentation
 
 | Topic                                                            | Guide                                       |

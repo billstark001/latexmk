@@ -104,19 +104,36 @@ async function main(argv: string[]) {
     return 0;
   }
   if (command === 'version' || command === '--version') {
-    console.log('latexmk-deploy 0.5.2');
+    console.log('latexmk-deploy 0.6.0');
     return 0;
   }
-  if (command !== 'bundle' && command !== 'runtime-bundle') {
+  if (command !== 'plan' && command !== 'bundle' && command !== 'runtime-bundle') {
     throw new Error(`unknown command: ${command}`);
   }
   const options = parseBundleOptions(rest, command);
   if (command === 'runtime-bundle') await runtimeBundle(options);
-  else await bundle(options);
+  else {
+    const lock = await readRuntimeLock();
+    const sources = await captureTeXLiveSources(options, lock);
+    const plan = deploymentPlan(options, sources.policy);
+    if (command === 'plan') console.log(JSON.stringify(plan, null, 2));
+    else await bundle(options, lock, sources, plan);
+  }
   return 0;
 }
 
-function parseBundleOptions(args: string[], command: 'bundle' | 'runtime-bundle') {
+const APP_POLICY_FLAGS = {
+  'shutdown-timeout': { type: 'string' },
+  'max-realtime-sessions': { type: 'string' },
+  'max-compile-cache-bytes': { type: 'string' },
+  'compile-cache-retention': { type: 'string' },
+  'resource-mode': { type: 'string' },
+  'resource-archive-uploads': { type: 'string' },
+  'resource-archive-downloads': { type: 'string' },
+  'require-pinned-index': { type: 'string' },
+} as const;
+
+function parseBundleOptions(args: string[], command: 'plan' | 'bundle' | 'runtime-bundle') {
   const { values } = parseArgs({
     args,
     options: {
@@ -139,6 +156,7 @@ function parseBundleOptions(args: string[], command: 'bundle' | 'runtime-bundle'
       engines: { type: 'string' },
       'compile-timeout': { type: 'string' },
       'max-concurrent': { type: 'string' },
+      ...APP_POLICY_FLAGS,
       'resource-cache-bytes': { type: 'string' },
       'max-resource-bytes': { type: 'string' },
       'resource-owner-bytes': { type: 'string' },
@@ -161,8 +179,20 @@ function parseBundleOptions(args: string[], command: 'bundle' | 'runtime-bundle'
   }
   const selectedPreset = resolvePreset(values.preset);
   const preset = selectedPreset ? DEPLOYMENT_PRESETS[selectedPreset] : undefined;
+  const flags = new Set(Object.keys(values));
+  if (command === 'plan') {
+    for (const name of ['out', 'build', 'force', 'push', 'save', 'cache-from', 'cache-to']) {
+      if (flags.has(name)) throw new Error(`--${name} cannot be used with the read-only plan command`);
+    }
+  }
+  if (command === 'runtime-bundle') {
+    for (const name of Object.keys(APP_POLICY_FLAGS)) {
+      if (flags.has(name)) throw new Error(`--${name} configures the application server`);
+    }
+  }
   const options = {
     command,
+    flags,
     profile: values.profile ?? 'slim',
     runtimeImage: values['runtime-image'] ?? '',
     texliveImage: values['texlive-image'] ?? '',
@@ -185,6 +215,14 @@ function parseBundleOptions(args: string[], command: 'bundle' | 'runtime-bundle'
     engines: values.engines ?? '',
     preset: selectedPreset,
     externalDatabase: values['external-database'] ?? false,
+    shutdownTimeout: values['shutdown-timeout'] ?? '15s',
+    maxRealtimeSessions: values['max-realtime-sessions'] ?? '16',
+    maxCompileCacheBytes: values['max-compile-cache-bytes'] ?? '16MiB',
+    compileCacheRetention: values['compile-cache-retention'] ?? '24h',
+    resourceMode: values['resource-mode'] ?? 'prepare',
+    resourceArchiveUploads: values['resource-archive-uploads'] ?? 'true',
+    resourceArchiveDownloads: values['resource-archive-downloads'] ?? 'true',
+    requirePinnedIndex: values['require-pinned-index'] ?? 'false',
     maxQueued: '100',
     maxUploadBytes: '64MiB',
     maxExpandedBytes: '256MiB',
@@ -213,26 +251,32 @@ function parseBundleOptions(args: string[], command: 'bundle' | 'runtime-bundle'
     serverSource: path.resolve(values['server-source'] ?? path.join(repoRoot, 'packages', 'server')),
     sharedSource: path.resolve(values['shared-source'] ?? path.join(repoRoot, 'packages', 'shared')),
   };
+  if (!['prepare', 'existing', 'disabled'].includes(options.resourceMode))
+    throw new Error('--resource-mode must be prepare, existing, or disabled');
+  for (const name of ['resource-archive-uploads', 'resource-archive-downloads', 'require-pinned-index'] as const) {
+    if (values[name] !== undefined && !['true', 'false'].includes(values[name]))
+      throw new Error(`--${name} must be true or false`);
+  }
   for (const [name, value] of [
-    ['--engines', options.engines],
-    ['--compile-timeout', options.compileTimeout],
-    ['--max-concurrent', options.maxConcurrent],
-    ['--resource-cache-bytes', options.resourceCacheBytes],
-    ['--max-resource-bytes', options.maxResourceBytes],
-    ['--resource-owner-bytes', options.resourceOwnerBytes],
-    ['--max-resource-files', options.maxResourceFiles],
-    ['--max-resource-prepares', options.maxResourcePrepares],
+    ['max-resource-files', options.maxResourceFiles],
+    ['max-resource-prepares', options.maxResourcePrepares],
+    ['max-concurrent', options.maxConcurrent],
+    ['max-realtime-sessions', options.maxRealtimeSessions],
   ]) {
-    if (/[\r\n\0]/.test(value)) throw new Error(`${name} must be a single configuration value`);
+    if (name === 'max-realtime-sessions' && value === '0') continue;
+    if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)))
+      throw new Error(`--${name} must be a positive integer`);
   }
-  for (const name of ['maxResourceFiles', 'maxResourcePrepares'] as const) {
-    if (!/^[1-9][0-9]*$/.test(options[name])) throw new Error(`${name} must be a positive integer`);
-  }
-  for (const name of ['resourceCacheBytes', 'maxResourceBytes', 'resourceOwnerBytes'] as const) {
-    if (!/^[1-9][0-9]*(?:[KMGT]i?B?|[kmgt])?$/.test(options[name]))
-      throw new Error(`${name} must be a positive byte quantity`);
-  }
-  if (!/^[1-9][0-9]*$/.test(options.maxConcurrent)) throw new Error('--max-concurrent must be a positive integer');
+  if (Number(options.maxResourceFiles) > 1_000_000) throw new Error('--max-resource-files exceeds 1000000');
+  const cache = byteLimit('resource-cache-bytes', options.resourceCacheBytes);
+  const owner = byteLimit('resource-owner-bytes', options.resourceOwnerBytes);
+  const environment = byteLimit('max-resource-bytes', options.maxResourceBytes);
+  if (environment > cache || environment > owner)
+    throw new Error('resource cache and owner limits must cover one environment');
+  if (options.maxCompileCacheBytes !== '0') byteLimit('max-compile-cache-bytes', options.maxCompileCacheBytes);
+  durationSeconds('compile-timeout', options.compileTimeout);
+  durationSeconds('compile-cache-retention', options.compileCacheRetention);
+  const stopGracePeriod = `${durationSeconds('shutdown-timeout', options.shutdownTimeout) + 5}s`;
   if (!['slim', 'full'].includes(options.profile)) throw new Error('--profile must be slim or full');
   if (!['none', 'token', 'postgres'].includes(options.auth)) throw new Error('--auth must be none, token, or postgres');
   if (!['postgres', 'pglite'].includes(options.database)) throw new Error('--database must be postgres or pglite');
@@ -241,7 +285,17 @@ function parseBundleOptions(args: string[], command: 'bundle' | 'runtime-bundle'
   if (options.externalDatabase && (options.auth !== 'postgres' || options.database !== 'postgres'))
     throw new Error('--external-database requires --auth postgres --database postgres');
   if (options.preset && options.auth === 'none') throw new Error('--auth none cannot be used with a deployment preset');
-  if (!options.engines) options.engines = options.profile === 'slim' ? 'xelatex' : 'xelatex,lualatex,pdflatex';
+  if (/[\r\n\0]/.test(options.engines)) throw new Error('--engines must be a single configuration value');
+  if (!options.engines) options.engines = profileDefaults(options.profile).LATEXMK_ENGINES;
+  options.engines = [
+    ...new Set(
+      options.engines
+        .split(',')
+        .map((name) => name.trim())
+        .filter(Boolean),
+    ),
+  ].join(',');
+  if (!options.engines) throw new Error('--engines must include at least one engine');
   if (command === 'runtime-bundle' && options.runtimeImage) throw new Error('--runtime-image belongs to bundle');
   if (!options.runtimeImage) options.runtimeImage = `latexmk-runtime:${options.profile}-local`;
   if (!options.tag)
@@ -267,20 +321,66 @@ function parseBundleOptions(args: string[], command: 'bundle' | 'runtime-bundle'
     throw new Error('--texlive-package-index and --texlive-package-index-sha256 must be used together');
   if (options.texlivePackageIndexSHA256 && !/^[a-f0-9]{64}$/.test(options.texlivePackageIndexSHA256))
     throw new Error('--texlive-package-index-sha256 must contain 64 lowercase hexadecimal characters');
-  if (command === 'bundle' && (options.texliveImage || options.texliveRepository))
+  if (command !== 'runtime-bundle' && (options.texliveImage || options.texliveRepository))
     throw new Error('TeX options belong to runtime-bundle');
   if (options.push && !options.build) throw new Error('--push requires --build');
   if (options.push && options.save) throw new Error('--save cannot be combined with --push');
   if (options.platform.includes(',') && options.build && !options.push)
     throw new Error('multi-platform builds require --push');
   if (options.save && !options.build) throw new Error('--save requires --build');
-  return options;
+  return { ...options, stopGracePeriod };
 }
 
 function resolvePreset(value = ''): keyof typeof DEPLOYMENT_PRESETS | '' {
   if (value && !Object.hasOwn(DEPLOYMENT_PRESETS, value))
     throw new Error('--preset must be railway-serverless, lightsail-tokyo, or railway');
   return value as keyof typeof DEPLOYMENT_PRESETS | '';
+}
+
+function profileDefaults(profile: string) {
+  return {
+    LATEXMK_IMAGE_PROFILE: profile === 'slim' ? 'xelatex-cjk-slim' : 'texlive-full',
+    LATEXMK_ENGINES: profile === 'slim' ? 'xelatex' : 'xelatex,lualatex,pdflatex',
+  };
+}
+
+// Reject impossible server budgets before replacing the bundle directory.
+function byteLimit(name: string, value: string) {
+  const units: Record<string, bigint> = {
+    '': 1n,
+    kb: 1000n,
+    mb: 1000n ** 2n,
+    gb: 1000n ** 3n,
+    kib: 1024n,
+    mib: 1024n ** 2n,
+    gib: 1024n ** 3n,
+  };
+  const match = /^(\d+)(?:\.(\d+))?([kmg]i?b)?$/i.exec(value);
+  if (!match || value.length > 128 || (match[2] && !match[3]))
+    throw new Error(`--${name} must be a positive byte quantity`);
+  const [, whole, fraction = '', suffix = ''] = match;
+  const bytes = (BigInt(whole + fraction) * units[suffix.toLowerCase()]) / 10n ** BigInt(fraction.length);
+  let max = (1n << 63n) - 1n;
+  if (name === 'max-resource-bytes') max = (max - 1n) / 8n;
+  if (name === 'resource-cache-bytes') max /= 2n;
+  if (name === 'max-compile-cache-bytes') max = (max - (16n << 20n) - 1n) / 2n;
+  if (bytes < 1n || bytes > max) throw new Error(`--${name} is outside the supported byte range`);
+  return bytes;
+}
+
+// Compose otherwise sends SIGKILL after 10s, before the default 15s drain.
+function durationSeconds(name: string, value: string) {
+  const units: Record<string, number> = { h: 3600e9, m: 60e9, s: 1e9, ms: 1e6, us: 1e3, µs: 1e3, μs: 1e3, ns: 1 };
+  const term = /(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h)/y;
+  let nanos = 0;
+  const error = new Error(`--${name} must be a positive Go duration`);
+  while (term.lastIndex < value.length) {
+    const part = term.exec(value);
+    if (!part) throw error;
+    nanos += Math.floor(Number(part[1]) * units[part[2]]);
+  }
+  if (nanos < 1 || nanos >= 2 ** 63) throw error;
+  return Math.ceil(nanos / 1e9);
 }
 
 type BundleOptions = ReturnType<typeof parseBundleOptions>;
@@ -384,13 +484,16 @@ async function writeTeXLiveSources(out: string, captured: Awaited<ReturnType<typ
   for (const name of await readdir(directory)) await chmod(path.join(directory, name), 0o644);
 }
 
-async function bundle(options: BundleOptions) {
+async function bundle(
+  options: BundleOptions,
+  lock: RuntimeLock,
+  sources: Awaited<ReturnType<typeof captureTeXLiveSources>>,
+  plan: DeploymentPlan,
+) {
   await assertSeparateOutput(options.out, options.serverSource);
   await assertSeparateOutput(options.out, options.sharedSource);
   await ensureSource(options.serverSource);
   await ensureSource(options.sharedSource);
-  const lock = await readRuntimeLock();
-  const sources = await captureTeXLiveSources(options, lock);
   await prepareOutput(options.out, options.force);
   await writeTeXLiveSources(options.out, sources);
   await cp(options.serverSource, path.join(options.out, 'server'), {
@@ -417,7 +520,7 @@ async function bundle(options: BundleOptions) {
       .replaceAll('__DOCKER_CLI_IMAGE__', lock.dockerCliImage)
       .replaceAll('__GO_IMAGE__', lock.goImage)
       .replaceAll('__RUNTIME_IMAGE__', options.runtimeImage)
-      .replaceAll('__IMAGE_PROFILE__', options.profile === 'slim' ? 'xelatex-cjk-slim' : 'texlive-full'),
+      .replaceAll('__IMAGE_PROFILE__', plan.image.environment.LATEXMK_IMAGE_PROFILE),
   );
   await writeFile(
     path.join(options.out, '.dockerignore'),
@@ -441,8 +544,9 @@ async function bundle(options: BundleOptions) {
       '**/*.zip',
     ].join('\n') + '\n',
   );
-  await writeFile(path.join(options.out, '.env.example'), renderEnv(options), 'utf8');
-  await writeFile(path.join(options.out, 'compose.yaml'), renderCompose(options), 'utf8');
+  await writeFile(path.join(options.out, 'deployment-plan.json'), JSON.stringify(plan, null, 2) + '\n');
+  await writeFile(path.join(options.out, '.env.example'), renderEnv(options, plan), 'utf8');
+  await writeFile(path.join(options.out, 'compose.yaml'), renderCompose(options, plan), 'utf8');
   if (options.preset.startsWith('railway')) {
     await writeFile(
       path.join(options.out, 'railway.json'),
@@ -461,7 +565,7 @@ async function bundle(options: BundleOptions) {
       ) + '\n',
     );
   }
-  await writeFile(path.join(options.out, 'README.md'), renderReadme(options), 'utf8');
+  await writeFile(path.join(options.out, 'README.md'), renderReadme(options, plan), 'utf8');
   await writeFile(
     path.join(options.out, 'latexmk-deploy.json'),
     `${JSON.stringify(
@@ -475,10 +579,8 @@ async function bundle(options: BundleOptions) {
         deploymentPreset: options.preset || 'custom',
         externalDatabase: options.externalDatabase,
         imageTag: options.tag,
-        engines: options.engines
-          .split(',')
-          .map((value) => value.trim())
-          .filter(Boolean),
+        engines: options.engines.split(','),
+        deploymentPlan: 'deployment-plan.json',
         shellEscapeAllowed: options.allowShellEscape,
         texliveSources: sources.policy,
       },
@@ -511,6 +613,7 @@ async function runtimeBundle(options: BundleOptions) {
   await writeTeXLiveSources(options.out, sources);
   const image = options.texliveImage || lock.images[options.profile];
   const repository = options.texliveRepository || lock.repository;
+  const defaults = profileDefaults(options.profile);
   const template = await readFile(path.join(packageRoot, 'runtime', 'Dockerfile'), 'utf8');
   await writeFile(
     path.join(options.out, 'Dockerfile'),
@@ -519,8 +622,8 @@ async function runtimeBundle(options: BundleOptions) {
       .replaceAll('__TEXLIVE_REPOSITORY__', repository)
       .replaceAll('__TEXLIVE_YEAR__', String(lock.texliveYear))
       .replaceAll('__PROFILE__', options.profile)
-      .replaceAll('__IMAGE_PROFILE__', options.profile === 'slim' ? 'xelatex-cjk-slim' : 'texlive-full')
-      .replaceAll('__ENGINES__', options.profile === 'slim' ? 'xelatex' : 'xelatex,lualatex,pdflatex'),
+      .replaceAll('__IMAGE_PROFILE__', defaults.LATEXMK_IMAGE_PROFILE)
+      .replaceAll('__ENGINES__', defaults.LATEXMK_ENGINES),
   );
   for (const name of [
     'install-texlive.sh',
@@ -644,41 +747,113 @@ async function prepareOutput(out: string, force: boolean) {
   await mkdir(out, { recursive: true });
 }
 
-function renderEnv(options: BundleOptions) {
-  const lines = [
-    'PORT=8080',
-    `LATEXMK_IMAGE_PROFILE=${options.profile === 'slim' ? 'xelatex-cjk-slim' : 'texlive-full'}`,
-    `LATEXMK_AUTH_MODE=${options.auth}`,
-    `LATEXMK_DATABASE_MODE=${options.database}`,
-    `LATEXMK_ENGINES=${options.engines}`,
-    `LATEXMK_ALLOW_SHELL_ESCAPE=${options.allowShellEscape}`,
-    `LATEXMK_COMPILE_TIMEOUT=${options.compileTimeout}`,
-    `LATEXMK_MAX_CONCURRENT_COMPILES=${options.maxConcurrent}`,
-    `LATEXMK_MAX_QUEUED_JOBS=${options.maxQueued}`,
-    `LATEXMK_MAX_UPLOAD_BYTES=${options.maxUploadBytes}`,
-    `LATEXMK_MAX_EXPANDED_BYTES=${options.maxExpandedBytes}`,
-    `LATEXMK_MAX_ARTIFACT_BYTES=${options.maxArtifactBytes}`,
-    `LATEXMK_MAX_FILES=${options.maxFiles}`,
-    `LATEXMK_MAX_LOG_BYTES=${options.maxLogBytes}`,
-    `LATEXMK_MAX_STATE_BYTES=${options.maxStateBytes}`,
-    `LATEXMK_RESOURCE_CACHE_DIR=${options.stateDir}/environments`,
-    'LATEXMK_TEXLIVE_SOURCES_FILE=/usr/local/lib/latexmk/texlive-sources.json',
-    `LATEXMK_RESOURCE_CACHE_BYTES=${options.resourceCacheBytes}`,
-    `LATEXMK_MAX_RESOURCE_BYTES=${options.maxResourceBytes}`,
-    `LATEXMK_RESOURCE_OWNER_BYTES=${options.resourceOwnerBytes}`,
-    `LATEXMK_MAX_RESOURCE_FILES=${options.maxResourceFiles}`,
-    `LATEXMK_MAX_CONCURRENT_RESOURCE_PREPARES=${options.maxResourcePrepares}`,
-    'LATEXMK_RESOURCE_PREPARE_TIMEOUT=5m',
-    `LATEXMK_RESOURCE_RETENTION=${options.blobRetention}`,
-    'LATEXMK_RESOURCE_REGISTRY_FILE=',
-    `LATEXMK_MAX_UPLOAD_SESSIONS=${options.maxUploadSessions}`,
-    `LATEXMK_RESULT_RETENTION=${options.resultRetention}`,
-    `LATEXMK_SNAPSHOT_RETENTION=${options.snapshotRetention}`,
-    `LATEXMK_BLOB_RETENTION=${options.blobRetention}`,
-    `LATEXMK_STATE_SWEEP_INTERVAL=${options.stateSweepInterval}`,
-    `LATEXMK_STATE_DIR=${options.stateDir}`,
-    'LATEXMK_CORS_ORIGINS=',
+type DeploymentPlan = ReturnType<typeof deploymentPlan>;
+
+// Only the generated .env example contains credential placeholders. The JSON
+// plan names required secrets without reading operator files or process.env.
+function deploymentPlan(options: BundleOptions, sources: TeXLiveSources) {
+  const preset = options.preset ? `preset:${options.preset}` : 'default';
+  const profile = `profile:${options.profile}`;
+  const source = (flag: string, base = 'default') => (options.flags.has(flag) ? `--${flag}` : base);
+  const variables: Record<string, string> = {};
+  const provenance: Record<string, string> = {};
+  const set = (key: string, value: string | boolean, origin = 'default') => {
+    variables[key] = String(value);
+    provenance[key] = origin;
+  };
+  set('LATEXMK_AUTH_MODE', options.auth, source('auth'));
+  set('LATEXMK_DATABASE_MODE', options.database, source('database'));
+  if (options.flags.has('engines')) set('LATEXMK_ENGINES', options.engines, '--engines');
+  set('LATEXMK_ALLOW_SHELL_ESCAPE', options.allowShellEscape, source('allow-shell-escape'));
+  set('LATEXMK_COMPILE_TIMEOUT', options.compileTimeout, source('compile-timeout', preset));
+  set('LATEXMK_SHUTDOWN_TIMEOUT', options.shutdownTimeout, source('shutdown-timeout'));
+  set('LATEXMK_MAX_CONCURRENT_COMPILES', options.maxConcurrent, source('max-concurrent', preset));
+  set('LATEXMK_MAX_QUEUED_JOBS', options.maxQueued, preset);
+  set('LATEXMK_MAX_UPLOAD_BYTES', options.maxUploadBytes, preset);
+  set('LATEXMK_MAX_EXPANDED_BYTES', options.maxExpandedBytes, preset);
+  set('LATEXMK_MAX_ARTIFACT_BYTES', options.maxArtifactBytes, preset);
+  set('LATEXMK_MAX_FILES', options.maxFiles, preset);
+  set('LATEXMK_MAX_LOG_BYTES', options.maxLogBytes, preset);
+  set('LATEXMK_MAX_STATE_BYTES', options.maxStateBytes, preset);
+  set('LATEXMK_MAX_REALTIME_SESSIONS', options.maxRealtimeSessions, source('max-realtime-sessions'));
+  set('LATEXMK_MAX_COMPILE_CACHE_BYTES', options.maxCompileCacheBytes, source('max-compile-cache-bytes'));
+  set('LATEXMK_COMPILE_CACHE_RETENTION', options.compileCacheRetention, source('compile-cache-retention'));
+  set('LATEXMK_RESOURCE_MODE', options.resourceMode, source('resource-mode'));
+  set('LATEXMK_RESOURCE_ARCHIVE_UPLOADS', options.resourceArchiveUploads, source('resource-archive-uploads'));
+  set('LATEXMK_RESOURCE_ARCHIVE_DOWNLOADS', options.resourceArchiveDownloads, source('resource-archive-downloads'));
+  set('LATEXMK_REQUIRE_PINNED_INDEX', options.requirePinnedIndex, source('require-pinned-index'));
+  set('LATEXMK_RESOURCE_CACHE_DIR', `${options.stateDir}/environments`, preset);
+  set('LATEXMK_RESOURCE_CACHE_BYTES', options.resourceCacheBytes, source('resource-cache-bytes', preset));
+  set('LATEXMK_MAX_RESOURCE_BYTES', options.maxResourceBytes, source('max-resource-bytes', preset));
+  set('LATEXMK_RESOURCE_OWNER_BYTES', options.resourceOwnerBytes, source('resource-owner-bytes', preset));
+  set('LATEXMK_MAX_RESOURCE_FILES', options.maxResourceFiles, source('max-resource-files', preset));
+  set('LATEXMK_MAX_CONCURRENT_RESOURCE_PREPARES', options.maxResourcePrepares, source('max-resource-prepares', preset));
+  set('LATEXMK_RESOURCE_PREPARE_TIMEOUT', '5m');
+  set('LATEXMK_RESOURCE_RETENTION', options.blobRetention, preset);
+  set('LATEXMK_RESOURCE_REGISTRY_FILE', '');
+  set('LATEXMK_MAX_UPLOAD_SESSIONS', options.maxUploadSessions, preset);
+  set('LATEXMK_RESULT_RETENTION', options.resultRetention, preset);
+  set('LATEXMK_SNAPSHOT_RETENTION', options.snapshotRetention, preset);
+  set('LATEXMK_BLOB_RETENTION', options.blobRetention, preset);
+  set('LATEXMK_STATE_SWEEP_INTERVAL', options.stateSweepInterval, preset);
+  set('LATEXMK_STATE_DIR', options.stateDir, preset);
+  set('LATEXMK_CORS_ORIGINS', '');
+
+  const secretVariables: string[] = [];
+  if (options.auth === 'token') secretVariables.push('LATEXMK_API_TOKEN');
+  if (options.auth === 'postgres') secretVariables.push('DATABASE_URL', 'LATEXMK_BOOTSTRAP_TOKEN');
+  const mounts = [
+    { path: '/tmp', type: 'tmpfs', options: `exec,size=${options.tmpfsSize},mode=1777`, source: preset },
+    ...(options.stateVolume
+      ? [{ path: options.stateDir, type: 'volume', uid: 10001, gid: 10001, source: preset }]
+      : []),
   ];
+  return {
+    schemaVersion: 1,
+    preset: options.preset || 'custom',
+    image: {
+      change: 'rebuild',
+      profile: options.profile,
+      tag: options.tag,
+      runtimeImage: options.runtimeImage,
+      platform: options.platform || 'host',
+      texliveSources: sources,
+      provenance: {
+        profile: source('profile'),
+        runtimeImage: source('runtime-image', profile),
+        tag: source('tag'),
+        platform: source('platform'),
+        archiveMirrors: source('texlive-archive-mirror'),
+        packageIndex: source('texlive-package-index', 'runtime-inventory'),
+      },
+      environment: {
+        PORT: '8080',
+        ...profileDefaults(options.profile),
+        LATEXMK_TEMP_DIR: '/tmp',
+        LATEXMK_TEXLIVE_SOURCES_FILE: '/usr/local/lib/latexmk/texlive-sources.json',
+      },
+    },
+    provider: {
+      change: 'restart',
+      variables,
+      provenance,
+      secretVariables,
+      mounts,
+      database: options.auth === 'postgres' ? options.database : 'none',
+      externalDatabase: options.externalDatabase,
+      memoryLimit: options.memoryLimit,
+      pidsLimit: options.pidsLimit,
+      stopGracePeriod: options.stopGracePeriod,
+      readOnlyRoot: true,
+      noNewPrivileges: true,
+      dropCapabilities: ['ALL'],
+    },
+  };
+}
+
+function renderEnv(options: BundleOptions, plan: DeploymentPlan) {
+  const environment = { ...plan.image.environment, ...plan.provider.variables };
+  const lines = Object.entries(environment).map(([key, value]) => `${key}=${value}`);
   if (options.auth === 'token') lines.push('LATEXMK_API_TOKEN=replace-with-a-long-random-token');
   if (options.auth === 'postgres' && options.database === 'postgres' && options.externalDatabase) {
     lines.push(
@@ -698,7 +873,9 @@ function renderEnv(options: BundleOptions) {
   return `${lines.join('\n')}\n`;
 }
 
-function renderCompose(options: BundleOptions) {
+function renderCompose(options: BundleOptions, plan: DeploymentPlan) {
+  const { provider } = plan;
+  const [temporary, state] = provider.mounts;
   const fullPostgres = options.auth === 'postgres' && options.database === 'postgres' && !options.externalDatabase;
   const pglite = options.auth === 'postgres' && options.database === 'pglite';
   const depends = fullPostgres
@@ -733,12 +910,12 @@ function renderCompose(options: BundleOptions) {
 `
       : '';
   const volumes = [];
-  if (options.stateVolume) volumes.push('  latexmk-state:');
+  if (state) volumes.push('  latexmk-state:');
   if (fullPostgres) volumes.push('  latexmk-postgres:');
   if (pglite) volumes.push('  latexmk-pglite:');
-  const stateMount = options.stateVolume
+  const stateMount = state
     ? `    volumes:
-      - latexmk-state:${options.stateDir}
+      - latexmk-state:${state.path}
 `
     : '';
   const volumeSection =
@@ -755,19 +932,20 @@ ${volumes.join('\n')}
 ${options.platform && !options.platform.includes(',') ? `    platform: ${options.platform}\n` : ''}    env_file: .env
     ports:
       - "8080:8080"
-    read_only: true
-    mem_limit: ${options.memoryLimit}
-    pids_limit: ${options.pidsLimit}
+    read_only: ${provider.readOnlyRoot}
+    mem_limit: ${provider.memoryLimit}
+    pids_limit: ${provider.pidsLimit}
+    stop_grace_period: ${provider.stopGracePeriod}
     tmpfs:
-      - /tmp:exec,size=${options.tmpfsSize},mode=1777
+      - ${temporary.path}:${temporary.options}
     security_opt:
-      - no-new-privileges:true
+      - no-new-privileges:${provider.noNewPrivileges}
     cap_drop:
-      - ALL
+      - ${provider.dropCapabilities.join('\n      - ')}
 ${stateMount}${depends}${database}${volumeSection}`;
 }
 
-function renderReadme(options: BundleOptions) {
+function renderReadme(options: BundleOptions, plan: DeploymentPlan) {
   return `# latexmk PaaS bundle
 
 Profile: **${options.profile}**  
@@ -784,7 +962,19 @@ The application Dockerfile never installs TeX packages.
 It embeds \`texlive-resources/texlive-sources.json\` for ordered archive sources.
 Set \`LATEXMK_TEXLIVE_SOURCES_FILE\` to another administrator-managed file to override it.
 If no package index is imported here, the server uses a verified index from the
-runtime inventory when available; archive mirrors never select another package version.
+runtime inventory when available. Archive mirrors never select another package version.
+
+## Deploying the image directly
+
+Read \`deployment-plan.json\` before deploying. Only the image settings are built in.
+The provider does not apply \`.env.example\` or Compose automatically.
+
+1. Apply \`provider.variables\` to the service. The requested resource mode is \`${options.resourceMode}\`.
+2. ${plan.provider.secretVariables.length ? `Set ${plan.provider.secretVariables.join(' and ')} through the provider secret store.` : 'Authentication is disabled. Keep the service private.'}
+3. ${options.stateVolume ? `Mount persistent state at ${options.stateDir} writable by UID/GID 10001.` : 'State is ephemeral and is lost on replacement.'} Provide writable, executable \`/tmp\` and apply the limits in the plan.
+4. Allow \`${options.stopGracePeriod}\` for termination so the server can drain work for \`${options.shutdownTimeout}\`.
+5. Restart the service after variable or mount changes and check \`/v1/meta\`.
+${options.auth === 'postgres' ? '\nAn image-only deployment needs a separate database service. Compose sidecars are absent.\n' : ''}
 
 ## Local verification
 
@@ -800,7 +990,7 @@ The container listens on \`PORT\`, writes transient workspaces under \`/tmp\` an
 stores incremental source blobs plus result archives in the configured state
 directory. The selected policy retains results for \`${options.resultRetention}\`,
 snapshots for \`${options.snapshotRetention}\`, and unreferenced blobs for
-\`${options.blobRetention}\`; the server sweeps these caches every
+\`${options.blobRetention}\`. The server sweeps these caches every
 \`${options.stateSweepInterval}\`. It runs as an unprivileged user, ignores
 project/user latexmk rc files, and disables shell escape unless explicitly enabled.
 
@@ -844,6 +1034,7 @@ function printHelp() {
   console.log(`latexmk-deploy
 
 Usage:
+  latexmk-deploy plan [options]          Print the application plan as JSON without writing files
   latexmk-deploy bundle [options]
   latexmk-deploy runtime-bundle [options]
 
@@ -868,6 +1059,14 @@ Options:
   --engines LIST               Comma-separated server engine allowlist
   --compile-timeout DURATION   Server compile timeout
   --max-concurrent N           Maximum simultaneous compiles
+  --shutdown-timeout DURATION  Total drain deadline (default: 15s)
+  --max-realtime-sessions N    Shared realtime limit (default: 16, 0 disables)
+  --max-compile-cache-bytes SIZE  Server auxiliary cache budget (default: 16MiB, 0 disables)
+  --compile-cache-retention DURATION  Positive cache retention (default: 24h)
+  --resource-mode MODE         prepare (default), existing, or disabled
+  --resource-archive-uploads true|false    Allow client package archives (default: true)
+  --resource-archive-downloads true|false  Allow server archive downloads (default: true)
+  --require-pinned-index true|false        Require a local pinned index (default: false)
   --resource-cache-bytes SIZE  Package archive and environment cache budget
   --max-resource-bytes SIZE    Expanded resource limit per environment
   --resource-owner-bytes SIZE  Resource manifest budget per owner

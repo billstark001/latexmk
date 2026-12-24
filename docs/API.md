@@ -16,13 +16,37 @@ Process liveness check. It does not access the database or TeX toolchain.
 
 ## `GET /readyz`
 
-Readiness check. When full PostgreSQL or PGlite socket is configured, it performs a GORM/pgx probe.
+Readiness includes the database probe when configured. During [drain](OPERATIONS.md#shutdown-and-drain) it returns HTTP 503 with `server_draining`. Liveness, metadata, existing job/session reads, results, lease renewal and cleanup remain available through the drain window.
 
 ## `GET /v1/meta`
 
 Public server, image, toolchain, cache-retention, and resource-limit metadata. It never includes secrets, database URLs, or user data.
 
-`capabilities.maxCompileCacheBytes` reports the maximum uncompressed reusable state per cache. `compileCache` is true only when retention and this limit are positive. `isolatedWorkspaces` describes the controller's default runtime; a resource-bound request uses its resolved baseline's image to determine isolation. Clients must not use the default-runtime flag to override an explicitly selected baseline.
+Plain metadata describes the controller runtime used without an environment digest. To inspect a registered runtime, use `GET /v1/meta?baseline=ID` with compile authentication. Obtain the ID from the environment's `baseline.id` or the authenticated inventory. Its `default` can differ from the controller ID `default`. Selection changes the effective engine set, toolchain and isolation. All baselines share the deployment's capacity, state and cache budgets. Discovery performs no upstream network probe.
+
+The existing capability fields and the following decisions use the same evaluator as request admission. Each decision has `state`, `retryable`, and, when blocked, `code` and `message`.
+
+| Field under `capabilities` | Meaning |
+| --- | --- |
+| `baseline`, `engines`, `isolatedWorkspaces` | Selected runtime ID, enabled engines and isolation |
+| `admission` | Whether the instance accepts new work |
+| `resources.policy` | Configured mode and archive/index controls |
+| `resources.environments`, `resources.preparation` | Access to environments and permission to provision new ones |
+| `resources.archiveUploads`, `resources.archiveDownloads` | Client negotiation/upload and server archive network access |
+| `resources.packageIndex` | Local prerequisites for resolving additional packages on the selected runtime |
+| `reuse.portable`, `reuse.checkpoint`, `reuse.realtime` | Portable cache, full session checkpoint and realtime session decisions |
+
+An `enabled` decision describes support under the current policy. Request-specific access, quotas, file integrity and upstream availability are checked during the request. For example, `resourceEnvironments` remains true in `existing` mode while `resourceArchiveUploads` is false. Positive retention and a positive `maxCompileCacheBytes` are both required for `compileCache`. Policy, transient readiness and drain state never enter resource identities.
+
+Policy failures preserve `error` and add `state`, `code` and `retryable`. The CLI checks the advertised decision before starting uploads.
+
+| State | HTTP | Example codes |
+| --- | --- | --- |
+| `disabled` | 403 | `resource_environments_disabled`, `resource_preparation_disabled`, `resource_archive_uploads_disabled`, `resource_archive_downloads_disabled`, `compile_cache_disabled`, `realtime_disabled` |
+| `unsupported` | 422 | `checkpoint_unsupported`, `checkpoint_requires_reuse`, `workspace_unsupported`, `resource_package_unsupported` |
+| `unavailable` | 503 | `server_draining`, `resource_environments_unavailable`, `resource_index_required`, `resource_index_invalid`, `resource_index_unavailable` |
+
+Use `retryable` to decide whether a retry can help. A missing required index needs operator action. Session, queue and revision-rate limits return retryable 429 responses. Malformed input retains the existing 400 contract.
 
 ## `POST /v1/compile`
 
@@ -103,13 +127,15 @@ These endpoints require compilation authentication. Environment digests identify
 | Endpoint | Request / result |
 | --- | --- |
 | `GET /v1/environments` | `{ "baselines": [...], "default": "default" }`; registered runtime inventories |
-| `POST /v1/environments/resolve` | `baseline`, `resources`, `provided`, `requires`; returns the resolved environment and missing blob hashes |
+| `POST /v1/environments/resolve` | `baseline`, `resources`, `provided`, `requires` and optional `digest` for exact ready selection |
 | `PUT /v1/environments/{digest}/blobs/{sha256}` | Exact declared resource bytes, verified by size and SHA-256 |
 | `POST /v1/environments/{digest}/prepare` | Empty body; prepares the authorized environment and returns its manifest |
 | `GET /v1/environments/{digest}` | Owner-authorized manifest and cache availability |
 | `GET /v1/environments/{digest}/package-archives` | Authorized resolved package identities, archive availability, per-archive byte limit and transport source policy |
 | `PUT /v1/environments/{digest}/package-archives/{sha512}` | Exact resolved TeX Live run archive, bounded and SHA-512 verified; `204 No Content` on success |
 | `GET /v1/environments/{digest}/resources/{resourceID}/blobs/{sha256}` | Exports a declared blob only when that specific resource permits redistribution |
+
+In `existing` mode, resolution matches the authenticated owner's complete normalized spec against ready environments on the selected baseline. Include the locked `digest` to select a particular package closure. An explicit digest always requires an existing authorized match, even in `prepare` mode. Missing and foreign digests both return 404. Repeating preparation for an authorized ready environment returns it immediately without consuming a preparation slot. See [resource policy](RESOURCES.md).
 
 Resolve accepts transport manifests, not client paths, Docker images, shell commands or repository overrides. Each resource has an `id`, `type`, optional `kind`/`mount`, and package requirements, registered `ref`, or resource-relative `files` (`path`, `size`, `sha256`). `provided` checks the selected baseline and never installs missing packages. The current portable contract verifies baseline-provided TeX Live packages; file/server resources requiring exact project paths must be bundled or represented by a separate target's explicit baseline requirements.
 
@@ -211,7 +237,16 @@ The plaintext token is returned only once. The database stores only its SHA-256 
 
 ## Realtime sessions
 
-All session endpoints use the existing compile authentication and owner boundary. Session availability is advertised by `realtimeSessions`, `isolatedWorkspaces`, `maxRealtimeSessions` and `sessionTTLMS` inside metadata `capabilities`. See [realtime behavior](REALTIME.md).
+All session endpoints use compile authentication and owner isolation. For the selected runtime, check `capabilities.reuse.realtime` and the relevant reuse decision before creating the session. The following combinations apply across protocol 2.
+
+| Request                              | `auxiliary.server`          | Native               | Isolated                |
+| ------------------------------------ | --------------------------- | -------------------- | ----------------------- |
+| Ordinary job or `workspace: "fresh"` | omitted, `none` or `retain` | Cold                 | Cold                    |
+| Ordinary job or `workspace: "fresh"` | `reuse`                     | Portable auxiliaries | Portable auxiliaries    |
+| `workspace: "reuse"`                 | `reuse`                     | Unsupported          | Full session checkpoint |
+| `workspace: "reuse"`                 | omitted, `none` or `retain` | Unsupported          | Unsupported             |
+
+A server with disabled cache storage rejects reuse. Retention alone never enables reuse. Failed admission does not create a new session. See [realtime behavior](REALTIME.md).
 
 - `POST /v1/sessions`: strict JSON `{ "projectId": "paper", "workspace": "fresh|reuse", "request": COMPILE_REQUEST, "idempotencyKey": "16-to-64-byte-key" }`. Returns 201 and `Location`. Compile options are immutable for its lifetime. Replaying the same key and payload returns the same live session, including when the first response was lost. Keys are scoped to the owner and retained for the session lifetime; different payloads with the same key return 400.
 - `GET /v1/sessions/:id`: reads state without renewing the lease; returns revision, latest/running/ pending job IDs, last successful job ID, event sequence and expiration.

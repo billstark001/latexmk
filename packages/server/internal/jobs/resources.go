@@ -31,7 +31,7 @@ func (m *Manager) pinEnvironment(owner, digest string) (*resources.Lease, error)
 		return nil, nil
 	}
 	if m.environments == nil {
-		return nil, errors.New("resource environments are not configured")
+		return nil, m.cfg.ResourceAccess(false).Environments.Err()
 	}
 	return m.environments.Pin(owner, digest)
 }

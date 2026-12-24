@@ -322,15 +322,14 @@ func TestArchiveCachePublishesOnlyVerifiedBytesWithinQuota(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			selected := pkg
 			selected.Checksum = test.checksum
-			directory := t.TempDir()
-			name, size, err := cachedPackageArchive(
+			m := testManager(t)
+			directory := filepath.Join(m.dir, "archives")
+			name, size, err := m.cachedPackageArchive(
 				context.Background(),
-				directory,
 				server.URL+"/snapshot",
 				selected,
 				test.limit,
 				server.Client(),
-				nil,
 			)
 			if (err != nil) != test.wantErr {
 				t.Fatalf("download returned size %d, error %v", size, err)
@@ -369,19 +368,18 @@ func TestArchiveCacheSingleFlightRepairAndLeaseCancellation(t *testing.T) {
 		_, _ = w.Write(contents)
 	}))
 	defer server.Close()
-	directory := t.TempDir()
+	m := testManager(t)
+	directory := filepath.Join(m.dir, "archives")
 	var group sync.WaitGroup
 	results := make(chan error, 8)
 	for range 8 {
 		group.Go(func() {
-			name, size, err := cachedPackageArchive(
+			name, size, err := m.cachedPackageArchive(
 				context.Background(),
-				directory,
 				server.URL,
 				pkg,
 				4096,
 				server.Client(),
-				nil,
 			)
 			if err == nil &&
 				(name != filepath.Join(directory, pkg.Checksum+".tar.xz") || size != int64(len(contents))) {
@@ -393,14 +391,12 @@ func TestArchiveCacheSingleFlightRepairAndLeaseCancellation(t *testing.T) {
 	<-entered
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, _, err := cachedPackageArchive(
+	if _, _, err := m.cachedPackageArchive(
 		ctx,
-		directory,
 		server.URL,
 		pkg,
 		4096,
 		server.Client(),
-		nil,
 	); !errors.Is(
 		err,
 		context.Canceled,
@@ -425,14 +421,12 @@ func TestArchiveCacheSingleFlightRepairAndLeaseCancellation(t *testing.T) {
 	if err := os.WriteFile(name, []byte("corrupt"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := cachedPackageArchive(
+	if _, _, err := m.cachedPackageArchive(
 		context.Background(),
-		directory,
 		server.URL,
 		pkg,
 		4096,
 		server.Client(),
-		nil,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -440,14 +434,12 @@ func TestArchiveCacheSingleFlightRepairAndLeaseCancellation(t *testing.T) {
 	if err != nil || !bytes.Equal(data, contents) || hits.Load() != 2 {
 		t.Fatalf("bad cache was not refetched and atomically repaired: %q %d %v", data, hits.Load(), err)
 	}
-	if _, _, err := cachedPackageArchive(
+	if _, _, err := m.cachedPackageArchive(
 		context.Background(),
-		directory,
 		server.URL,
 		pkg,
 		1,
 		server.Client(),
-		nil,
 	); err == nil {
 		t.Fatal("cache hit bypassed the environment byte budget")
 	}

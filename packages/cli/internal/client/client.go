@@ -105,14 +105,18 @@ func New(baseURL, token string, timeout time.Duration, insecure bool) (*Client, 
 		BaseURL:          baseURL,
 		Token:            token,
 		HTTP:             &http.Client{Timeout: timeout, Transport: transport},
-		UserAgent:        "latexmk-cli/0.5.2",
+		UserAgent:        "latexmk-cli/0.6.0",
 		RespectGitIgnore: true,
 	}, nil
 }
 
 func (c *Client) Metadata(ctx context.Context) (protocol.Metadata, error) {
 	var meta protocol.Metadata
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/v1/meta", nil)
+	endpoint := c.BaseURL + "/v1/meta"
+	if c.SelectedBaseline != nil {
+		endpoint += "?baseline=" + url.QueryEscape(c.SelectedBaseline.ID)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return meta, err
 	}
@@ -127,6 +131,14 @@ func (c *Client) Metadata(ctx context.Context) (protocol.Metadata, error) {
 	}
 	if err := decodeAPIResponse(resp.Body, 1<<20, &meta, false); err != nil {
 		return meta, c.responseError(resp, "invalid_api_response", err)
+	}
+	if c.SelectedBaseline != nil && meta.Capabilities.Baseline != "" &&
+		meta.Capabilities.Baseline != c.SelectedBaseline.ID {
+		return meta, c.responseError(
+			resp,
+			"invalid_api_response",
+			errors.New("metadata describes a different baseline"),
+		)
 	}
 	return meta, nil
 }
@@ -255,17 +267,10 @@ func (c *Client) Compile(
 	if err != nil {
 		return CompileOutput{}, err
 	}
-	if err := validateResourceCapability(request, meta); err != nil {
+	if err := ValidateCompileRequest(request, meta); err != nil {
 		return CompileOutput{}, err
-	}
-	if request.Auxiliary.Server == "reuse" &&
-		(!meta.Capabilities.CompileCache || !meta.Capabilities.QueuedJobs || !meta.Capabilities.IncrementalUpload) {
-		return CompileOutput{}, &CapabilityError{Capability: "server compile cache"}
 	}
 	request.RecordInputs = meta.Capabilities.DependencyInputs
-	if err := validateAuxiliaryCapability(request, meta); err != nil {
-		return CompileOutput{}, err
-	}
 	request.DetectMissingFiles = meta.Capabilities.NeedsFiles && (c.UploadMode == "" || c.UploadMode == "auto")
 	captured, err := c.freezeSelection(ctx, request, nil, selection, meta, nil)
 	if err != nil {
@@ -346,19 +351,13 @@ func (c *Client) StartCompile(ctx context.Context, request protocol.CompileReque
 	if err != nil {
 		return StartCompileOutput{}, err
 	}
-	if err := validateResourceCapability(request, meta); err != nil {
+	if err := ValidateCompileRequest(request, meta); err != nil {
 		return StartCompileOutput{}, err
 	}
 	if !meta.Capabilities.IncrementalUpload || !meta.Capabilities.QueuedJobs {
 		return StartCompileOutput{}, &CapabilityError{Capability: "detached queued compilation"}
 	}
-	if request.Auxiliary.Server == "reuse" && !meta.Capabilities.CompileCache {
-		return StartCompileOutput{}, &CapabilityError{Capability: "server compile cache"}
-	}
 	request.RecordInputs = meta.Capabilities.DependencyInputs
-	if err := validateAuxiliaryCapability(request, meta); err != nil {
-		return StartCompileOutput{}, err
-	}
 	request.DetectMissingFiles = meta.Capabilities.NeedsFiles && (c.UploadMode == "" || c.UploadMode == "auto")
 	captured, err := c.freezeSelection(ctx, request, nil, selection, meta, nil)
 	if err != nil {

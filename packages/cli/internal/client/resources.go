@@ -65,6 +65,9 @@ func validateEnvironment(environment resources.Environment) error {
 	if digest != environment.Digest {
 		return errors.New("server environment digest does not match its manifest")
 	}
+	if environment.Ready && len(environment.Missing) != 0 {
+		return errors.New("ready environment requested additional resource uploads")
+	}
 	return nil
 }
 
@@ -163,6 +166,16 @@ func (c *Client) uploadResourceBlob(ctx context.Context, digest string, file pro
 }
 
 func validateResourceCapability(request protocol.CompileRequest, meta protocol.Metadata) error {
+	if admission := meta.Capabilities.Admission; admission != nil {
+		if err := admission.Err(); err != nil {
+			return err
+		}
+	}
+	if access := meta.Capabilities.Resources; request.EnvironmentDigest != "" && access != nil {
+		if err := access.Environments.Err(); err != nil {
+			return err
+		}
+	}
 	if request.EnvironmentDigest != "" &&
 		(!meta.Capabilities.ResourceEnvironments || !meta.Capabilities.QueuedJobs || !meta.Capabilities.IncrementalUpload) {
 		return &CapabilityError{Capability: "resource environments"}

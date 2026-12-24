@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"github.com/billstark001/latexmk/packages/cli/internal/client"
+	"github.com/billstark001/latexmk/packages/shared/protocol"
 	"github.com/billstark001/latexmk/packages/shared/resources"
 )
 
@@ -107,6 +108,12 @@ func classifyAgentError(err error) (string, map[string]any, bool, int) {
 	if errors.Is(err, context.Canceled) {
 		return "cancelled", nil, false, 1
 	}
+	var availability *protocol.Availability
+	if errors.As(err, &availability) {
+		return "unsupported_capability", map[string]any{
+			"serverCode": availability.Code, "state": availability.State,
+		}, availability.Retryable, 1
+	}
 	var capabilityErr *client.CapabilityError
 	if errors.As(err, &capabilityErr) {
 		return "unsupported_capability", map[string]any{"capability": capabilityErr.Capability}, false, 1
@@ -148,6 +155,9 @@ func classifyHTTPError(cause error, err *client.HTTPError) (string, map[string]a
 	}
 	if err.ServerCode != "" {
 		details["serverCode"] = err.ServerCode
+		if err.State != "" {
+			details["state"] = err.State
+		}
 		if len(err.ResourceDetails) > 0 {
 			details["resource"] = err.ResourceDetails
 		}
@@ -170,6 +180,9 @@ func classifyHTTPError(cause error, err *client.HTTPError) (string, map[string]a
 		err.StatusCode == http.StatusRequestTimeout
 	if err.Retryable != nil {
 		retryable = *err.Retryable
+	}
+	if err.State != "" {
+		return "unsupported_capability", details, retryable, 1
 	}
 	switch err.StatusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
