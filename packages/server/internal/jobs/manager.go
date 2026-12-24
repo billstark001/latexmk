@@ -762,7 +762,9 @@ func (m *Manager) run(ctx context.Context, worker int, id string) {
 	defer cancelJob()
 	m.admissionMu.Lock()
 	if m.drainExpired() {
-		_ = m.cancel(ctx, id, drainMessage)
+		// Keep the publication registered for CancelRemaining. The worker
+		// context is cancelled at the cutoff and cannot persist this change.
+		finishSession = false
 		m.admissionMu.Unlock()
 		return
 	}

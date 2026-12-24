@@ -18,6 +18,25 @@ import (
 	"github.com/billstark001/latexmk/packages/shared/resources"
 )
 
+func TestTemporaryStorageWithoutUserCacheDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, key := range []string{"HOME", "XDG_CACHE_HOME", "LocalAppData", "LATEXMK_CLI_RESOURCE_CACHE_DIR"} {
+		t.Setenv(key, "")
+	}
+	if _, err := os.UserCacheDir(); err == nil {
+		t.Skip("platform still provides a default cache directory")
+	}
+	writePublicationFiles(t, map[string]string{"main.tex": "source"})
+	code, stdout, stderr := captureCommandOutput(t, func() int {
+		return run([]string{"latexmk", "resources", "fetch", "--dry-run", "--resource-cache-storage",
+			"temporary", "--json", "main.tex"})
+	})
+	if code != 0 {
+		t.Fatalf("temporary mode required a user cache: %d %s %s", code, stdout, stderr)
+	}
+}
+
 func TestWorkspaceAndArchiveStorageArguments(t *testing.T) {
 	opts := compatibilityCompileSeed()
 	_, err := compileTestArguments([]string{"--workspace", "fresh", "--realtime", "--server-cache", "reuse",
@@ -175,6 +194,48 @@ func TestExistingEnvironmentUsesStrictDigestWithoutRefreshingLockOrUploading(t *
 	if err := bindCompileEnvironment(t.Context(), connected, base, meta, nil, &request); err != nil ||
 		request.EnvironmentDigest != "" || resolves.Load() != 1 {
 		t.Fatalf("unmanaged build provisioned an environment: %+v %v", request, err)
+	}
+}
+
+func TestPackChecksTargetRequirementsBeforeUploadInExistingMode(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	writePublicationFiles(t, map[string]string{
+		"main.tex":      "source",
+		".latexmk.json": `{"targets":{"paper":{"entry":"main.tex","requires":{"tools":["bibtex"]}}}}`,
+	})
+	caps := policyCapabilities("default", false)
+	caps.Resources.Policy.Mode = "existing"
+	caps.Resources.Preparation = protocol.Availability{State: "disabled", Code: "resource_preparation_disabled"}
+	var resolved atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/meta":
+			_ = json.NewEncoder(w).Encode(protocol.Metadata{Capabilities: caps})
+		case "/v1/environments/resolve":
+			var req resources.ResolveRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil ||
+				len(req.Requires.Tools) != 1 || req.Requires.Tools[0] != "bibtex" {
+				t.Errorf("missing target requirements: %+v %v", req, err)
+			}
+			resolved.Store(true)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write(
+				[]byte(
+					`{"error":"no ready environment","state":"disabled","code":"resource_preparation_disabled","retryable":false}`,
+				),
+			)
+		default:
+			t.Errorf("unexpected request before requirements were met: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	code, stdout, stderr := captureCommandOutput(t, func() int {
+		return run([]string{"latexmk", "pack", "--target", "paper", "--verify", "--server", server.URL, "--json"})
+	})
+	if code != 1 || !resolved.Load() || !strings.Contains(stdout, "resource_preparation_disabled") {
+		t.Fatalf("pack bypassed requirements: %d %s %s", code, stdout, stderr)
 	}
 }
 

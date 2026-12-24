@@ -150,10 +150,13 @@ func main() {
 	case <-timer.C:
 	case <-shutdownCtx.Done():
 	}
+	// Interrupt compiler processes and request contexts at the cutoff even
+	// if a database operation is still holding the queue's admission lock.
+	// Durable cancellation has its own deadline and survives this signal.
+	stopWorkers()
 	done := make(chan error, 1)
 	go func() {
 		cancelErr := queue.CancelRemaining(shutdownCtx)
-		stopWorkers()
 		done <- errors.Join(cancelErr, httpServer.Shutdown(shutdownCtx), queue.Wait(shutdownCtx))
 	}()
 	select {
@@ -162,7 +165,6 @@ func main() {
 		err = shutdownCtx.Err()
 	}
 	if err != nil {
-		stopWorkers()
 		_ = httpServer.Close()
 		logger.Error("server shutdown failed", "error", err)
 		os.Exit(1)

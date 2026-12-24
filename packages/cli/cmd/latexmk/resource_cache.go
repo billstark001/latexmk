@@ -14,6 +14,9 @@ import (
 )
 
 func resolveResourceCache(opts *compileOptions) error {
+	if opts.resourceCache.Storage == "temporary" && opts.resourceCache.Directory == "" {
+		return nil
+	}
 	directory, err := resourcecache.Directory(opts.resourceCache.Directory, opts.projectRoot)
 	if err != nil {
 		return err

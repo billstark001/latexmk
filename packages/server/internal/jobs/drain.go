@@ -56,8 +56,15 @@ func (m *Manager) CancelRemaining(ctx context.Context) error {
 			if changed && previous == "queued" {
 				m.releaseJobInputs(rec)
 				m.endPublication(id)
-				if s := m.sessions[rec.Job.SessionID]; s != nil && s.state.PendingJobID == id {
-					s.state.PendingJobID = ""
+				if s := m.sessions[rec.Job.SessionID]; s != nil {
+					// A worker may have claimed the revision immediately
+					// before the cutoff, while its durable status is queued.
+					if s.state.PendingJobID == id {
+						s.state.PendingJobID = ""
+					}
+					if s.state.RunningJobID == id {
+						s.state.RunningJobID = ""
+					}
 					m.publishSessionLocked(s, "finished", rec.Job)
 				}
 			}

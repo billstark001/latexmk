@@ -456,8 +456,12 @@ func (m *Manager) CloseSession(ctx context.Context, ownerID, id string) error {
 }
 
 func (m *Manager) closeSessionLocked(ctx context.Context, s *liveSession) error {
+	reason := "session closed"
+	if m.drainExpired() {
+		reason = drainMessage
+	}
 	if s.state.PendingJobID != "" {
-		if err := m.cancel(ctx, s.state.PendingJobID, "session closed"); err != nil {
+		if err := m.cancel(ctx, s.state.PendingJobID, reason); err != nil {
 			return err
 		}
 	}
@@ -471,7 +475,7 @@ func (m *Manager) closeSessionLocked(ctx context.Context, s *liveSession) error 
 			return err
 		}
 		now := time.Now().UTC()
-		rec.Job.Status, rec.Job.Error, rec.Job.FinishedAt = "cancelled", "session closed", &now
+		rec.Job.Status, rec.Job.Error, rec.Job.FinishedAt = "cancelled", reason, &now
 		if _, err := m.transition(ctx, rec, "running"); err != nil {
 			return err
 		}

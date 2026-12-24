@@ -253,11 +253,14 @@ func load(start string, envOverride *string) (Resolved, error) {
 	if err := cfg.ResourceCache.Validate(); err != nil {
 		return Resolved{}, err
 	}
-	cacheDirectory, err := resourcecache.Directory(cfg.ResourceCache.Directory, "")
-	if err != nil {
-		return Resolved{}, fmt.Errorf("resourceCache.directory: %w", err)
+	// Exclude known cache paths even when flags later select temporary
+	// storage. Only persistent storage requires a default user cache.
+	if _, cacheErr := os.UserCacheDir(); cfg.ResourceCache.Directory != "" || cacheErr == nil {
+		cfg.ResourceCache.Directory, err = resourcecache.Directory(cfg.ResourceCache.Directory, "")
+		if err != nil {
+			return Resolved{}, fmt.Errorf("resourceCache.directory: %w", err)
+		}
 	}
-	cfg.ResourceCache.Directory = cacheDirectory
 
 	cfg.Exclude = mergePatterns(cfg.Exclude, DefaultDeny())
 
@@ -408,7 +411,7 @@ func load(start string, envOverride *string) (Resolved, error) {
 		Targets:          cfg.Targets,
 		DefaultTarget:    cfg.DefaultTarget,
 		DenyFiles: []string{
-			cacheDirectory,
+			cfg.ResourceCache.Directory,
 			userPath,
 			filepath.Join(userDir, "token"),
 			envPath,

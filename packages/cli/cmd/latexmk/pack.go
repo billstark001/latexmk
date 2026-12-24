@@ -320,7 +320,8 @@ func runPack(args []string) int {
 		Provided: planner.Provided(),
 		Requires: opts.requires,
 	}
-	managedEnvironment := len(resourceCapture.Resources) != 0 || packing.verifyIn != "" || opts.environment != "" ||
+	managedEnvironment := needsResourceEnvironment(opts) || len(resourceCapture.Resources) != 0 ||
+		packing.verifyIn != "" ||
 		packing.publication != ""
 	if connected != nil && (managedEnvironment || (view.RequiresBuild && bindDefaultEnvironment(meta))) {
 		if managedEnvironment {

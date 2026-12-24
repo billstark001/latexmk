@@ -21,6 +21,11 @@ import zipfile
 COMPILER = r"""#!/bin/sh
 set -eu
 case "${1:-}" in -v|--version) echo 'Latexmk fixture 1'; exit 0;; esac
+bin=$(dirname "$0")
+if test -f "$bin/block"; then
+  echo "$$" > "$bin/worker.pid"
+  exec sleep 20
+fi
 entry=''
 for arg in "$@"; do entry="$arg"; done
 stem=$(basename "$entry" .tex)
@@ -184,8 +189,29 @@ def main():
                 (project / "keep.zip").write_bytes(b"previous package")
                 run(command + ["pack", "--publication", "missing-font", "--json"], project, environment, succeeds=False)
                 assert (project / "keep.zip").read_bytes() == b"previous package"
+
+                # Wait for a real child process, then make sure shutdown
+                # interrupts it before the 10s compile timeout can fire.
+                (binaries / "block").touch()
+                run(command + ["--detach", "--json"], project, environment)
+                pid_file = binaries / "worker.pid"
+                for _ in range(100):
+                    if pid_file.exists() and pid_file.read_text().strip():
+                        break
+                    time.sleep(0.05)
+                else:
+                    raise AssertionError("compiler did not start")
+                pid = int(pid_file.read_text())
+                process.terminate()
+                assert process.wait(timeout=5) == 0
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    raise AssertionError("compiler survived the drain cutoff")
                 print(json.dumps({"resourceProtocol": "passed", "warmCache": "passed",
-                                  "existingOnlyRestart": "passed", "drain": "passed",
+                                  "existingOnlyRestart": "passed", "drain": "passed", "workerStopped": "passed",
                                   "fontInvalidation": "passed", "bundleAndLicense": "passed",
                                   "omittedFontCannotBorrowWorkingEnvironment": "passed",
                                   "compiler": "deterministic fixture", "temporaryFiles": "removed"}))

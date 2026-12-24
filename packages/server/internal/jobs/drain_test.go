@@ -183,3 +183,34 @@ func TestDrainDeadlineWinsBeforeShutdownSweep(t *testing.T) {
 	}
 	m.endPublication(job.ID)
 }
+
+func TestDrainCutoffBetweenClaimAndWorkerStart(t *testing.T) {
+	m, req := sessionManager(t)
+	ctx := t.Context()
+	session, err := m.CreateSession(ctx, "owner", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := m.SubmitRevision(ctx, "owner", session.ID, planRevision(t, m, req, "claimed", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.takeSession(<-m.queue) != job.ID {
+		t.Fatal("revision was not claimed")
+	}
+	worker, stop := context.WithCancel(ctx)
+	m.BeginDrain(time.Now())
+	stop()
+	m.run(worker, 1, job.ID)
+	if m.publications[job.ID] == nil {
+		t.Fatal("worker dropped the queued revision before durable cancellation")
+	}
+	if err := m.CancelRemaining(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, err := m.Get(ctx, "owner", job.ID)
+	if err != nil || state.Status != "cancelled" || state.Error != drainMessage ||
+		m.sessions[session.ID].state.RunningJobID != "" || len(m.publications) != 0 || m.queued != 0 {
+		t.Fatalf("claimed revision survived drain: %+v %v", state, err)
+	}
+}
