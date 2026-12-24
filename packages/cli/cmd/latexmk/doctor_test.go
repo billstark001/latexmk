@@ -78,7 +78,7 @@ func TestDoctorSeparatesSupportedAndEnabledUsingSelectedBaseline(t *testing.T) {
 			}
 			opts := compileOptions{projectRoot: t.TempDir(), engine: "xelatex", environment: test.environment,
 				realtime: test.realtime, auxiliary: protocol.AuxiliaryOptions{Server: test.policy}}
-			result := diagnoseRealtime(opts, meta, doctorTestInventory(), nil)
+			result := diagnoseRealtime(t.Context(), &client.Client{}, opts, meta, doctorTestInventory(), nil)
 			if result.Realtime.Supported != test.supported || result.Realtime.Enabled != test.enabled {
 				t.Fatalf("unexpected diagnosis: %#v", result)
 			}
@@ -245,7 +245,7 @@ func TestDoctorReportsFrozenLocksAndUnavailableInventory(t *testing.T) {
 		environment: "image", auxiliary: protocol.AuxiliaryOptions{Server: "reuse"},
 		resourceOptions: resources.Options{LockMode: "frozen"}}
 	meta, inventory := doctorTestMetadata(), doctorTestInventory()
-	result := diagnoseRealtime(opts, meta, inventory, nil)
+	result := diagnoseRealtime(t.Context(), &client.Client{}, opts, meta, inventory, nil)
 	if result.Realtime.Enabled || !hasDoctorReason(result, "frozen-lock-missing") {
 		t.Fatalf("missing frozen lock: %#v", result)
 	}
@@ -253,22 +253,22 @@ func TestDoctorReportsFrozenLocksAndUnavailableInventory(t *testing.T) {
 	if err := cliresources.SavePlan(root, "", "target:paper", plan); err != nil {
 		t.Fatal(err)
 	}
-	result = diagnoseRealtime(opts, meta, inventory, nil)
+	result = diagnoseRealtime(t.Context(), &client.Client{}, opts, meta, inventory, nil)
 	if !result.Realtime.Enabled || result.Realtime.Baseline.ID != "image" {
 		t.Fatalf("matching lock did not pin image baseline: %#v", result)
 	}
 	opts.requires.Tools = []string{"biber"}
-	result = diagnoseRealtime(opts, meta, inventory, nil)
+	result = diagnoseRealtime(t.Context(), &client.Client{}, opts, meta, inventory, nil)
 	if result.Realtime.Enabled || !hasDoctorReason(result, "frozen-lock-stale") {
 		t.Fatalf("stale frozen lock: %#v", result)
 	}
 	opts.requires.Tools = nil
 	inventory.Baselines[1].Digest = strings.Repeat("e", 64)
-	result = diagnoseRealtime(opts, meta, inventory, nil)
+	result = diagnoseRealtime(t.Context(), &client.Client{}, opts, meta, inventory, nil)
 	if result.Realtime.Enabled || !hasDoctorReason(result, "locked-runtime-changed") {
 		t.Fatalf("baseline drift: %#v", result)
 	}
-	result = diagnoseRealtime(opts, meta, inventory, errors.New("unavailable"))
+	result = diagnoseRealtime(t.Context(), &client.Client{}, opts, meta, inventory, errors.New("unavailable"))
 	if result.Realtime.Enabled || !hasDoctorReason(result, "baseline-inventory-unavailable") {
 		t.Fatalf("unavailable inventory: %#v", result)
 	}
@@ -379,12 +379,12 @@ func TestDoctorChecksMetadataEngineWhenNoResourceBaseline(t *testing.T) {
 	meta.Capabilities.Engines = []string{"pdflatex"}
 	opts := compileOptions{projectRoot: t.TempDir(), entry: "main.tex", engine: "xelatex", realtime: true,
 		auxiliary: protocol.AuxiliaryOptions{Server: "reuse"}}
-	result := diagnoseRealtime(opts, meta, client.EnvironmentInventory{}, nil)
+	result := diagnoseRealtime(t.Context(), &client.Client{}, opts, meta, client.EnvironmentInventory{}, nil)
 	if result.Realtime.Enabled || !hasDoctorReason(result, "engine-unavailable") {
 		t.Fatalf("unsupported legacy engine reported enabled: %#v", result)
 	}
 	opts.engine = "pdflatex"
-	result = diagnoseRealtime(opts, meta, client.EnvironmentInventory{}, nil)
+	result = diagnoseRealtime(t.Context(), &client.Client{}, opts, meta, client.EnvironmentInventory{}, nil)
 	if !result.Realtime.Enabled {
 		t.Fatalf("supported metadata engine rejected: %#v", result)
 	}

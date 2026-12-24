@@ -31,11 +31,12 @@ func TestArchiveAcquisitionLogsFallbackAndCacheProvenanceWithoutSources(t *testi
 	policy := &model.SourcePolicy{Version: 1, ArchiveMirrors: []string{server.URL + "/blocked", server.URL + "/good"}}
 	var buffer bytes.Buffer
 	ctx := WithAcquisitionLogger(context.Background(), slog.New(slog.NewJSONHandler(&buffer, nil)), "req_provenance")
-	directory := t.TempDir()
-	if _, _, err := cachedPackageArchive(ctx, directory, server.URL, pkg, 4096, server.Client(), policy); err != nil {
+	m := testManager(t)
+	m.cfg.ResourceSourcePolicy = policy
+	if _, _, err := m.cachedPackageArchive(ctx, server.URL, pkg, 4096, server.Client()); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := cachedPackageArchive(ctx, directory, server.URL, pkg, 4096, server.Client(), policy); err != nil {
+	if _, _, err := m.cachedPackageArchive(ctx, server.URL, pkg, 4096, server.Client()); err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(buffer.String()), "\n")
@@ -59,7 +60,7 @@ func TestArchiveAcquisitionLogsFallbackAndCacheProvenanceWithoutSources(t *testi
 		}
 	}
 	if strings.Contains(buffer.String(), server.URL) || strings.Contains(buffer.String(), "private challenge") ||
-		strings.Contains(buffer.String(), directory) {
+		strings.Contains(buffer.String(), m.dir) {
 		t.Fatalf("acquisition event disclosed transport details: %s", buffer.String())
 	}
 }

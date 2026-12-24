@@ -59,6 +59,11 @@ TikZ, complex fonts, Glossaries, Biber, and large images substantially increase 
 | `LATEXMK_MAX_UPLOAD_SESSIONS` | `64` |
 | `LATEXMK_MAX_LOG_BYTES` | `8MiB` per stream |
 | `LATEXMK_MAX_STATE_BYTES` | `2GiB` |
+| `LATEXMK_RESOURCE_MODE` | `prepare` (also `existing` or `disabled`) |
+| `LATEXMK_RESOURCE_ARCHIVE_UPLOADS` | `true` |
+| `LATEXMK_RESOURCE_ARCHIVE_DOWNLOADS` | `true` |
+| `LATEXMK_REQUIRE_PINNED_INDEX` | `false` |
+| `LATEXMK_SHUTDOWN_TIMEOUT` | `15s` total |
 | `LATEXMK_RESOURCE_CACHE_DIR` | `STATE_DIR/environments`; separately accounted |
 | `LATEXMK_RESOURCE_CACHE_BYTES` | `4GiB`, including package archives and prepared trees |
 | `LATEXMK_MAX_RESOURCE_BYTES` | `512MiB` expanded per environment |
@@ -87,7 +92,15 @@ The resource directory cannot contain project state or overlap its managed sourc
 
 The administrator registry has `default`, `baselines` and `resources` fields. Baselines use the public inventory schema from [API](API.md#resource-environments), with a digest-pinned runner `image`, TeX Live snapshot, installed package revisions, engines, toolchain and `fontLookup` (`files` or `names`). Registering alternate baselines requires an already isolated controller with `LATEXMK_RUNNER_IMAGE` and a unique namespace; native compilation deployments cannot add Docker execution through the registry. All distinct images are checked at startup and must include the matching application worker binary. Resource entries have `ref`, a server-only `directory`, `kind`, `redistribution`, `licenseFiles`, optional exact `files`, and `owners` (empty means the catalog entry is public). Projects reference the immutable `ref`; they never choose a host directory or runner image. Register a genuine target-specific image and inventory before claiming target-environment verification; changing an inventory label does not reproduce a publishing service.
 
-`LATEXMK_RESULT_RETENTION` also bounds terminal job metadata. Shutdown first stops HTTP admission, then cancels and waits for compile workers up to `LATEXMK_SHUTDOWN_TIMEOUT`.
+Use the [deployment plan](DEPLOYMENT.md#plan-an-image-only-deployment) to check effective settings, provenance and provider-side work before restarting. Positive resource limits bound permitted work. Use `LATEXMK_RESOURCE_MODE` to restrict provisioning. Setting `LATEXMK_MAX_REALTIME_SESSIONS=0` disables sessions and `LATEXMK_MAX_COMPILE_CACHE_BYTES=0` disables reuse. Resource limits and `LATEXMK_COMPILE_CACHE_RETENTION` still require positive values. Disabled reuse suspends automatic pruning of portable entries. Re-enabling reuse restores normal expiry checks. `LATEXMK_RESULT_RETENTION` also bounds terminal job metadata.
+
+## Shutdown and drain
+
+SIGINT and SIGTERM close admission. Readiness returns HTTP 503 with `server_draining` so the load balancer can stop routing new jobs. Health checks, job and session reads, event streams, downloads, cancellation and cleanup remain available during drain. Clients may renew an existing valid lease only up to the cutoff. New uploads, jobs, resource preparation, sessions and revisions are rejected. Previously accepted jobs and the latest pending revision for each session remain scheduled.
+
+The drain window uses `LATEXMK_SHUTDOWN_TIMEOUT` minus the smaller of two seconds and one fifth of that budget. The default gives 13 seconds of drain and two seconds for cancellation and shutdown. At the cutoff the controller cancels unfinished jobs, records terminal status and closes streams and workers within the remaining budget. A database outage can prevent durable cancellation. Failure to shut down within the budget is logged and exits unsuccessfully. Allow additional platform grace time for process termination.
+
+Drain leaves ready environments and persistent cache entries in place. Realtime checkpoints expire with their session. Deploy a changed policy by restarting the controller. No runtime policy mutation endpoint is required.
 
 ## Image pinning
 

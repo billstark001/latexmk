@@ -194,9 +194,28 @@ func (c *Client) StreamSessionEvents(
 	return err
 }
 
-func (c *Client) ValidateRealtimeRequest(request protocol.CompileRequest, meta protocol.Metadata) error {
+func (c *Client) ValidateRealtimeRequest(
+	request protocol.CompileRequest,
+	workspace string,
+	meta protocol.Metadata,
+) error {
+	if workspace != "fresh" && workspace != "reuse" {
+		return errors.New("invalid realtime workspace")
+	}
+	if workspace == "reuse" && request.Auxiliary.Server != "reuse" {
+		return errors.New("checkpoint workspace requires auxiliary reuse")
+	}
 	if err := validateResourceCapability(request, meta); err != nil {
 		return err
+	}
+	reuse := meta.Capabilities.Reuse
+	if reuse != nil {
+		if err := reuse.Realtime.Err(); err != nil {
+			return err
+		}
+	}
+	if !meta.Capabilities.RealtimeSessions {
+		return &CapabilityError{Capability: "realtime sessions"}
 	}
 	if err := validateAuxiliaryCapability(request, meta); err != nil {
 		return err
@@ -206,15 +225,25 @@ func (c *Client) ValidateRealtimeRequest(request protocol.CompileRequest, meta p
 		isolated = c.SelectedBaseline.Image != ""
 	}
 	if request.Auxiliary.Server == "reuse" {
+		if workspace == "fresh" {
+			// Older servers could accept this combination but ignore reuse.
+			if reuse == nil {
+				return &CapabilityError{Capability: "portable realtime auxiliary reuse"}
+			}
+			if err := reuse.Portable.Err(); err != nil {
+				return err
+			}
+		} else if reuse != nil {
+			if err := reuse.Checkpoint.Err(); err != nil {
+				return err
+			}
+		}
 		if !meta.Capabilities.CompileCache {
 			return &CapabilityError{Capability: "server compile cache"}
 		}
-		if !isolated {
+		if workspace == "reuse" && !isolated {
 			return &CapabilityError{Capability: "isolated reusable workspaces"}
 		}
 	}
-	if isolated && request.ShellEscape {
-		return errors.New("isolated realtime workspaces do not allow shell escape")
-	}
-	return nil
+	return validateRuntime(request, meta.Capabilities, isolated)
 }

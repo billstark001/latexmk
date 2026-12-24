@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
@@ -20,6 +20,175 @@ function generateBundle(args, out) {
     encoding: 'utf8',
   });
 }
+
+function preview(args, cwd) {
+  return spawnSync(process.execPath, [path.join(root, 'src', 'index.ts'), 'plan', ...args], {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      LATEXMK_API_TOKEN: 'private-api-token',
+      LATEXMK_BOOTSTRAP_TOKEN: 'private-bootstrap-token',
+      DATABASE_URL: 'postgres://private-host',
+      LATEXMK_RESOURCE_MODE: 'disabled',
+    },
+  });
+}
+
+test('plan is read-only and reports the exact settings a provider needs to apply', async (t) => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'latexmk-plan-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const index = remoteIndex(runtimeLock.repository);
+  const digest = createHash('sha256').update(index).digest('hex');
+  const file = path.join(cwd, 'local-snapshot.tlpdb');
+  await writeFile(file, index);
+  const args = [
+    '--profile',
+    'full',
+    '--preset',
+    'railway',
+    '--auth',
+    'postgres',
+    '--external-database',
+    '--engines',
+    'xelatex, lualatex,xelatex',
+    '--max-concurrent',
+    '3',
+    '--resource-mode',
+    'prepare',
+    '--resource-archive-uploads',
+    'true',
+    '--resource-archive-downloads',
+    'false',
+    '--require-pinned-index',
+    'true',
+    '--texlive-package-index',
+    file,
+    '--texlive-package-index-sha256',
+    digest,
+    '--shutdown-timeout',
+    '1m2.5s',
+    '--max-realtime-sessions',
+    '0',
+    '--max-compile-cache-bytes',
+    '0',
+  ];
+  const result = preview(args, cwd);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(await readdir(cwd), ['local-snapshot.tlpdb']);
+  assert.doesNotMatch(result.stdout, /private-|replace-with|local-snapshot|postgres:\/\//);
+  const { image, provider } = JSON.parse(result.stdout);
+  assert.equal(image.change, 'rebuild');
+  assert.equal(image.environment.LATEXMK_ENGINES, 'xelatex,lualatex,pdflatex');
+  assert.equal(image.texliveSources.packageIndex.sha256, digest);
+  assert.equal(image.provenance.packageIndex, '--texlive-package-index');
+  assert.equal(provider.change, 'restart');
+  assert.deepEqual(provider.secretVariables, ['DATABASE_URL', 'LATEXMK_BOOTSTRAP_TOKEN']);
+  assert.equal(provider.variables.LATEXMK_ENGINES, 'xelatex,lualatex');
+  assert.equal(provider.variables.LATEXMK_MAX_CONCURRENT_COMPILES, '3');
+  assert.equal(provider.variables.LATEXMK_RESOURCE_CACHE_BYTES, '128MiB');
+  assert.equal(provider.variables.LATEXMK_RESOURCE_MODE, 'prepare');
+  assert.equal(provider.variables.LATEXMK_RESOURCE_ARCHIVE_UPLOADS, 'true');
+  assert.equal(provider.variables.LATEXMK_RESOURCE_ARCHIVE_DOWNLOADS, 'false');
+  assert.equal(provider.variables.LATEXMK_REQUIRE_PINNED_INDEX, 'true');
+  assert.equal(provider.variables.LATEXMK_MAX_REALTIME_SESSIONS, '0');
+  assert.equal(provider.variables.LATEXMK_MAX_COMPILE_CACHE_BYTES, '0');
+  assert.equal(provider.variables.LATEXMK_COMPILE_CACHE_RETENTION, '24h');
+  assert.equal(provider.stopGracePeriod, '68s');
+  assert.equal(provider.provenance.LATEXMK_RESOURCE_ARCHIVE_UPLOADS, '--resource-archive-uploads');
+  assert.equal(provider.provenance.LATEXMK_RESOURCE_CACHE_BYTES, 'preset:railway');
+  assert.equal(provider.provenance.LATEXMK_COMPILE_CACHE_RETENTION, 'default');
+  assert.deepEqual(Object.keys(provider.variables), Object.keys(provider.provenance));
+  assert.deepEqual(
+    provider.mounts.map((entry) => entry.path),
+    ['/tmp', '/var/lib/latexmk'],
+  );
+  assert.equal(provider.mounts[1].uid, 10001);
+  const out = path.join(cwd, 'bundle');
+  const bundle = generateBundle(['bundle', ...args], out);
+  assert.equal(bundle.status, 0, bundle.stderr);
+  const manifest = JSON.parse(await readFile(path.join(out, 'latexmk-deploy.json'), 'utf8'));
+  assert.equal(await readFile(path.join(out, manifest.deploymentPlan), 'utf8'), result.stdout);
+  const env = (await readFile(path.join(out, '.env.example'), 'utf8')).trim().split('\n');
+  for (const [key, value] of Object.entries({ ...image.environment, ...provider.variables })) {
+    assert.deepEqual(
+      env.filter((line) => line.startsWith(key + '=')),
+      [key + '=' + value],
+    );
+  }
+  const compose = await readFile(path.join(out, 'compose.yaml'), 'utf8');
+  assert.match(compose, /stop_grace_period: 68s/);
+  assert.match(compose, /latexmk-state:\/var\/lib\/latexmk/);
+  assert.doesNotMatch(await readFile(path.join(out, 'Dockerfile'), 'utf8'), /LATEXMK_RESOURCE_MODE|LATEXMK_AUTH_MODE/);
+});
+
+test('plan separates image defaults, operator controls, and ephemeral state', () => {
+  const result = preview([]);
+  assert.equal(result.status, 0, result.stderr);
+  const { image, provider } = JSON.parse(result.stdout);
+  assert.equal(image.environment.LATEXMK_ENGINES, 'xelatex');
+  assert.equal(image.provenance.packageIndex, 'runtime-inventory');
+  assert.deepEqual(provider.secretVariables, ['LATEXMK_API_TOKEN']);
+  assert.equal(provider.variables.LATEXMK_RESOURCE_MODE, 'prepare');
+  assert.equal(provider.variables.LATEXMK_RESOURCE_ARCHIVE_UPLOADS, 'true');
+  assert.equal(provider.variables.LATEXMK_RESOURCE_ARCHIVE_DOWNLOADS, 'true');
+  assert.equal(provider.variables.LATEXMK_REQUIRE_PINNED_INDEX, 'false');
+  assert.equal(provider.variables.LATEXMK_MAX_REALTIME_SESSIONS, '16');
+  assert.equal(provider.variables.LATEXMK_MAX_COMPILE_CACHE_BYTES, '16MiB');
+  assert.equal(provider.variables.LATEXMK_SHUTDOWN_TIMEOUT, '15s');
+  assert.equal(provider.stopGracePeriod, '20s');
+  assert.doesNotMatch(result.stdout, /private-|LATEXMK_CLI_|replace-with/);
+  for (const mode of ['existing', 'disabled']) {
+    const previewResult = preview(['--resource-mode', mode, '--preset', 'railway-serverless']);
+    assert.equal(previewResult.status, 0, previewResult.stderr);
+    const plan = JSON.parse(previewResult.stdout);
+    assert.deepEqual(plan.image, image);
+    assert.equal(plan.provider.variables.LATEXMK_RESOURCE_MODE, mode);
+    assert.equal(plan.provider.variables.LATEXMK_RESOURCE_CACHE_DIR, '/tmp/latexmk-state/environments');
+    assert.deepEqual(
+      plan.provider.mounts.map((entry) => entry.type),
+      ['tmpfs'],
+    );
+  }
+});
+
+test('plan rejects write options and invalid policy or limit values before any writes', async (t) => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), 'latexmk-plan-error-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  for (const args of [
+    ['--build'],
+    ['--push'],
+    ['--save', 'image.tar'],
+    ['--out', 'target'],
+    ['--force'],
+    ['--resource-mode', 'off'],
+    ['--resource-archive-uploads', 'yes'],
+    ['--resource-archive-downloads', '0'],
+    ['--require-pinned-index', 'true\nLATEXMK_AUTH_MODE=none'],
+    ['--resource-cache-bytes', '0'],
+    ['--max-resource-bytes', '0'],
+    ['--resource-owner-bytes', '0'],
+    ['--max-resource-files', '0'],
+    ['--max-resource-prepares', '0'],
+    ['--compile-cache-retention', '0'],
+    ['--max-realtime-sessions=-1'],
+    ['--max-compile-cache-bytes', '0MiB'],
+    ['--shutdown-timeout', '0s'],
+    ['--resource-owner-bytes', '1MiB'],
+    ['--max-resource-files', '1000001'],
+    ['--max-compile-cache-bytes', '2TiB'],
+  ]) {
+    assert.equal(preview(args, cwd).status, 2, JSON.stringify(args));
+  }
+  assert.deepEqual(await readdir(cwd), []);
+  const invalid = generateBundle(['runtime-bundle', '--resource-mode', 'disabled'], path.join(cwd, 'runtime'));
+  assert.equal(invalid.status, 2);
+  const sentinel = path.join(cwd, 'sentinel');
+  await writeFile(sentinel, 'unchanged');
+  const result = generateBundle(['bundle', '--force', '--resource-archive-downloads', 'sometimes'], cwd);
+  assert.equal(result.status, 2);
+  assert.equal(await readFile(sentinel, 'utf8'), 'unchanged');
+});
 
 test('application source policy is embedded and preserves ordered mirror overrides', async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'latexmk-source-policy-'));

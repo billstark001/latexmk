@@ -23,12 +23,7 @@ func (m *Manager) Prepare(ctx context.Context, owner, digest string) (model.Envi
 	if err := ctx.Err(); err != nil {
 		return model.Environment{}, err
 	}
-	select {
-	case m.prepares <- struct{}{}:
-		defer func() { <-m.prepares }()
-	case <-ctx.Done():
-		return model.Environment{}, ctx.Err()
-	}
+	admitted := false
 	for {
 		m.mu.Lock()
 		rec, access, err := m.authorizeLocked(owner, digest)
@@ -38,8 +33,13 @@ func (m *Manager) Prepare(ctx context.Context, owner, digest string) (model.Envi
 		}
 		view := m.viewLocked(rec, access)
 		if view.Ready {
+			access.Used = time.Now().UTC()
 			m.mu.Unlock()
 			return view, nil
+		}
+		if err := m.cfg.ResourceAccess(true).Preparation.Err(); err != nil {
+			m.mu.Unlock()
+			return model.Environment{}, err
 		}
 		if len(view.Missing) > 0 {
 			m.mu.Unlock()
@@ -52,6 +52,19 @@ func (m *Manager) Prepare(ctx context.Context, owner, digest string) (model.Envi
 				return model.Environment{}, ctx.Err()
 			case <-pending:
 				continue
+			}
+		}
+		// Ready no-ops and callers joining an in-flight preparation need no
+		// admission slot. Recheck authorization and readiness after waiting.
+		if !admitted {
+			m.mu.Unlock()
+			select {
+			case m.prepares <- struct{}{}:
+				admitted = true
+				defer func() { <-m.prepares }()
+				continue
+			case <-ctx.Done():
+				return model.Environment{}, ctx.Err()
 			}
 		}
 		reserve := m.preparationBytes(view)
@@ -172,16 +185,7 @@ func (m *Manager) prepareTree(ctx context.Context, env model.Environment) (tree 
 			err = errors.Join(err, os.RemoveAll(stage))
 		}
 	}()
-	if err = preparePackages(
-		ctx,
-		env.Baseline,
-		env.Packages,
-		filepath.Join(m.dir, "archives"),
-		stage,
-		m.cfg.MaxResourceBytes,
-		m.cfg.MaxResourceFiles,
-		m.cfg.ResourceSourcePolicy,
-	); err != nil {
+	if err = m.preparePackages(ctx, env.Baseline, env.Packages, stage); err != nil {
 		return tree, err
 	}
 	root, err := safefs.Open(stage)
@@ -381,10 +385,9 @@ func (m *Manager) Pin(owner, digest string) (*Lease, error) {
 }
 
 func (m *Manager) validateBaselineLocked(rec *record, env model.Environment) error {
-	baseline, ok := m.baselines[env.Baseline.ID]
-	if !ok || baseline.Digest != env.Baseline.Digest {
-		return errors.New("locked baseline is no longer registered")
-	}
+	// authorizeLocked checked the active registration. Verify each complete
+	// inventory as well before using it to select a runner for compilation.
+	baseline := m.baselines[env.Baseline.ID]
 	for _, inventory := range []model.Baseline{baseline, rec.Environment.Baseline, env.Baseline} {
 		actual, err := model.BaselineDigest(inventory)
 		if err != nil || actual != inventory.Digest || actual != baseline.Digest {

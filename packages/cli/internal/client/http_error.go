@@ -39,6 +39,7 @@ type HTTPError struct {
 	BodyTruncated    bool
 	MessageTruncated bool
 	ServerCode       string
+	State            string
 	Retryable        *bool
 	ResourceDetails  map[string]any
 	cause            error
@@ -166,6 +167,7 @@ func (c *Client) readHTTPError(resp *http.Response) *HTTPError {
 	var payload struct {
 		Error     string                     `json:"error"`
 		Code      string                     `json:"code"`
+		State     string                     `json:"state"`
 		Retryable *bool                      `json:"retryable"`
 		Details   map[string]json.RawMessage `json:"details"`
 	}
@@ -176,6 +178,10 @@ func (c *Client) readHTTPError(resp *http.Response) *HTTPError {
 	failure.Message, failure.MessageTruncated = c.safeResponseText(payload.Error, maxErrorMessageRunes)
 	if safeErrorCode(payload.Code) && !c.containsCredential(payload.Code) {
 		failure.ServerCode = payload.Code
+		switch payload.State {
+		case "disabled", "unsupported", "unavailable":
+			failure.State = payload.State
+		}
 		failure.Retryable = payload.Retryable
 		failure.ResourceDetails = c.resourceErrorDetails(payload.Details, true)
 	}

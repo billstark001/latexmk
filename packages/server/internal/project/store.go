@@ -580,7 +580,7 @@ func (m *Manager) Prune(ctx context.Context) (int64, error) {
 			return 0, err
 		}
 	}
-	if m.cfg.CompileCacheRetention > 0 {
+	if m.cfg.Reuse().Portable.Err() == nil {
 		requested, requestErr := m.pruneRequestedCacheExpiry(now)
 		if requestErr != nil {
 			return 0, requestErr

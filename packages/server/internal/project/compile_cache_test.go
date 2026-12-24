@@ -299,3 +299,29 @@ func TestCompileCacheSymlinksQuotasExpiryAndCleanup(t *testing.T) {
 		t.Fatal("cache survived cleanup")
 	}
 }
+
+func TestCacheDisableAndRestartPreserveUnexpiredReusableData(t *testing.T) {
+	m, s, key := cacheFixture(t)
+	root := t.TempDir()
+	out := cacheOutput(t, root, map[string]string{"main.aux": "saved"})
+	if _, err := m.SaveCompileCache(s, key, root, "job", time.Now(), out); err != nil {
+		t.Fatal(err)
+	}
+	cfg := m.cfg
+	cfg.MaxCompileCacheBytes = 0
+	cfg.CompileCacheRetention = time.Nanosecond
+	disabled, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := disabled.Prune(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := New(m.cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.RestoreCompileCache(s, key, t.TempDir()); got.Status != "hit" {
+		t.Fatal(got)
+	}
+}

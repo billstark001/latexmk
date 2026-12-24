@@ -12,6 +12,9 @@ import (
 )
 
 func loadResourceConfig(cfg *Config) error {
+	if err := cfg.loadResourcePolicy(); err != nil {
+		return err
+	}
 	cfg.ResourceCacheDir = os.Getenv("LATEXMK_RESOURCE_CACHE_DIR")
 	cfg.ResourceRegistryFile = os.Getenv("LATEXMK_RESOURCE_REGISTRY_FILE")
 	cfg.ResourceInventoryDir = env("LATEXMK_RUNTIME_INVENTORY_DIR", "/usr/local/lib/latexmk")

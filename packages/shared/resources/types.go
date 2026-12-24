@@ -80,6 +80,8 @@ type Baseline struct {
 }
 
 type ResolveRequest struct {
+	// Digest selects an existing locked environment without changing its spec.
+	Digest    string       `json:"digest,omitempty"`
 	Baseline  string       `json:"baseline,omitempty"`
 	Resources []Resource   `json:"resources,omitempty"`
 	Provided  []Resource   `json:"provided,omitempty"`

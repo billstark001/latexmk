@@ -31,11 +31,13 @@ import (
 	"github.com/billstark001/latexmk/packages/server/internal/store"
 	"github.com/billstark001/latexmk/packages/shared/jsonutil"
 	"github.com/billstark001/latexmk/packages/shared/protocol"
+	model "github.com/billstark001/latexmk/packages/shared/resources"
 )
 
 // Server owns the Gin engine and exposes the v2 content-addressed upload and
 // queued-job API. The legacy synchronous endpoint is opt-in.
 type Server struct {
+	baselines    map[string]model.Baseline
 	cfg          config.Config
 	meta         protocol.Metadata
 	runner       *compile.Runner
@@ -74,6 +76,12 @@ func New(
 		environments: environments,
 		logger:       logger,
 	}
+	if environments != nil {
+		s.baselines = make(map[string]model.Baseline)
+		for _, b := range environments.List() {
+			s.baselines[b.ID] = b
+		}
+	}
 	engine := gin.New()
 	engine.Use(s.recover(), s.requestID(), s.cors(), s.securityHeaders(), s.logRequests())
 	engine.GET("/healthz", s.health)
@@ -83,24 +91,29 @@ func New(
 	compileAuth := authManager.Middleware(false)
 	adminAuth := authManager.Middleware(true)
 	engine.GET("/v1/environments", compileAuth, s.listEnvironments)
-	engine.POST("/v1/environments/resolve", compileAuth, s.resolveEnvironment)
+	engine.POST("/v1/environments/resolve", compileAuth, s.admit, s.resolveEnvironment)
 	engine.GET("/v1/environments/:digest", compileAuth, s.inspectEnvironment)
-	engine.GET("/v1/environments/:digest/package-archives", compileAuth, s.listEnvironmentPackageArchives)
-	engine.PUT("/v1/environments/:digest/package-archives/:sha512", compileAuth, s.putEnvironmentPackageArchive)
-	engine.PUT("/v1/environments/:digest/blobs/:sha", compileAuth, s.putEnvironmentBlob)
-	engine.POST("/v1/environments/:digest/prepare", compileAuth, s.prepareEnvironment)
+	engine.GET("/v1/environments/:digest/package-archives", compileAuth, s.admit, s.listEnvironmentPackageArchives)
+	engine.PUT(
+		"/v1/environments/:digest/package-archives/:sha512",
+		compileAuth,
+		s.admit,
+		s.putEnvironmentPackageArchive,
+	)
+	engine.PUT("/v1/environments/:digest/blobs/:sha", compileAuth, s.admit, s.putEnvironmentBlob)
+	engine.POST("/v1/environments/:digest/prepare", compileAuth, s.admit, s.prepareEnvironment)
 	engine.GET("/v1/environments/:digest/resources/:resourceID/blobs/:sha", compileAuth, s.exportEnvironmentBlob)
 	if cfg.EnableLegacyCompile && cfg.RunnerImage == "" {
-		engine.POST("/v1/compile", compileAuth, s.compileLegacy)
+		engine.POST("/v1/compile", compileAuth, s.admit, s.compileLegacy)
 	}
-	engine.POST("/v1/uploads/plans", compileAuth, s.planUpload)
-	engine.PUT("/v1/uploads/:uploadID/blobs/:digest", compileAuth, s.putBlob)
-	engine.POST("/v1/uploads/:uploadID/commit", compileAuth, s.commitUpload)
-	engine.POST("/v1/sessions", compileAuth, s.createSession)
+	engine.POST("/v1/uploads/plans", compileAuth, s.admit, s.planUpload)
+	engine.PUT("/v1/uploads/:uploadID/blobs/:digest", compileAuth, s.admit, s.putBlob)
+	engine.POST("/v1/uploads/:uploadID/commit", compileAuth, s.admit, s.commitUpload)
+	engine.POST("/v1/sessions", compileAuth, s.admit, s.createSession)
 	engine.GET("/v1/sessions/:id", compileAuth, s.getSession)
 	engine.POST("/v1/sessions/:id/lease", compileAuth, s.renewSession)
 	engine.DELETE("/v1/sessions/:id", compileAuth, s.closeSession)
-	engine.POST("/v1/sessions/:id/revisions", compileAuth, s.submitRevision)
+	engine.POST("/v1/sessions/:id/revisions", compileAuth, s.admit, s.submitRevision)
 	engine.GET("/v1/sessions/:id/events", compileAuth, s.sessionEvents)
 	engine.GET("/v1/jobs", compileAuth, s.listJobs)
 	engine.GET("/v1/jobs/:id", compileAuth, s.getJob)
@@ -125,6 +138,9 @@ func (s *Server) health(c *gin.Context) {
 }
 
 func (s *Server) ready(c *gin.Context) {
+	if writePolicyError(c, s.jobs.Admission().Err()) {
+		return
+	}
 	if s.db != nil {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 		defer cancel()
@@ -134,12 +150,6 @@ func (s *Server) ready(c *gin.Context) {
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "ready"})
-}
-
-func (s *Server) metadata(c *gin.Context) {
-	meta := s.meta
-	meta.Timestamp = time.Now().UTC()
-	c.JSON(http.StatusOK, meta)
 }
 
 // compileLegacy is available only when explicitly enabled for migrating v1
@@ -229,7 +239,7 @@ func (s *Server) compileLegacy(c *gin.Context) {
 		return
 	}
 	if err := s.runner.Validate(workspace, request); err != nil {
-		writeError(c, http.StatusBadRequest, err.Error())
+		writeAdmissionError(c, http.StatusBadRequest, err)
 		return
 	}
 	principal, _ := auth.FromContext(c.Request.Context())
@@ -286,7 +296,7 @@ func (s *Server) planUpload(c *gin.Context) {
 	}
 	principal, _ := auth.FromContext(c.Request.Context())
 	if err := s.jobs.ValidateRequest(principal.ID, request.Request); err != nil {
-		writeError(c, http.StatusBadRequest, err.Error())
+		writeAdmissionError(c, http.StatusBadRequest, err)
 		return
 	}
 	plan, err := s.projects.Plan(principal.ID, request)
@@ -316,7 +326,7 @@ func (s *Server) commitUpload(c *gin.Context) {
 	}
 	job, err := s.jobs.Enqueue(c.Request.Context(), principal.ID, snapshot, request)
 	if err != nil {
-		writeError(c, http.StatusTooManyRequests, err.Error())
+		writeAdmissionError(c, http.StatusTooManyRequests, err)
 		return
 	}
 	c.Header("Location", "/v1/jobs/"+job.ID)

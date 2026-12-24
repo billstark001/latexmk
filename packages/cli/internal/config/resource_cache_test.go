@@ -64,3 +64,31 @@ func TestResourceCacheRejectsInvalidEnvironmentAndRelativePaths(t *testing.T) {
 		t.Fatal("relative cache directory accepted")
 	}
 }
+
+func TestResourceStorageIsIndependentOfAcquisition(t *testing.T) {
+	isolateUserConfig(t)
+	root := t.TempDir()
+	t.Setenv("LATEXMK_CLI_RESOURCE_CACHE_STORAGE", "")
+	t.Setenv("LATEXMK_RESOURCE_ACQUISITION", "")
+	cfg, err := Load(root, CredentialOptions{})
+	if err != nil || cfg.ResourceCache.Storage != "persistent" {
+		t.Fatalf("unexpected defaults: %+v %v", cfg.ResourceCache, err)
+	}
+	if err := os.WriteFile(filepath.Join(root, FileName),
+		[]byte(`{"resourceCache":{"storage":"temporary","acquisition":"client"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(root, CredentialOptions{})
+	if err != nil || cfg.ResourceCache.Storage != "temporary" || cfg.ResourceCache.Acquisition != "client" {
+		t.Fatalf("unexpected project settings: %+v %v", cfg.ResourceCache, err)
+	}
+	t.Setenv("LATEXMK_CLI_RESOURCE_CACHE_STORAGE", "persistent")
+	cfg, err = Load(root, CredentialOptions{})
+	if err != nil || cfg.ResourceCache.Storage != "persistent" || cfg.ResourceCache.Acquisition != "client" {
+		t.Fatalf("unexpected environment override: %+v %v", cfg.ResourceCache, err)
+	}
+	t.Setenv("LATEXMK_CLI_RESOURCE_CACHE_STORAGE", "unknown")
+	if _, err := Load(root, CredentialOptions{}); err == nil {
+		t.Fatal("invalid archive storage policy accepted")
+	}
+}

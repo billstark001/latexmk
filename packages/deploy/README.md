@@ -9,6 +9,19 @@ Both support `--profile slim|full`. The slim profile retains the existing CJK, X
 
 Extra project macro packages and fonts can use [resource environments](../../docs/RESOURCES.md) instead of another runtime build. Bundles emit a separately bounded resource cache on the same persistent volume (or ephemeral tmpfs for serverless). Resource byte/file/preparation limits can be overridden through `--resource-cache-bytes`, `--max-resource-bytes`, `--resource-owner-bytes`, `--max-resource-files` and `--max-resource-prepares`. Administrator catalogs and independent publishing baselines are configured at service startup; no publishing platform is silently emulated by the slim/full choice.
 
+## Preview application settings
+
+Run `plan` with the same application settings you intend to use for `bundle`. It prints JSON and never invokes Docker or writes a bundle.
+
+```sh
+node packages/deploy/src/index.ts plan \
+  --profile slim --preset railway --platform linux/amd64 \
+  --resource-mode prepare --require-pinned-index true \
+  --resource-archive-uploads true --resource-archive-downloads false
+```
+
+The generated `deployment-plan.json` has the same contents. `image` describes the built-in settings and their sources. `provider.variables` contains the environment map for a service restart and `provider.provenance` records the flag, preset or default behind each entry. `provider.secretVariables` contains names only. For an image-only deployment, apply the service variables, secrets, mounts, limits and shutdown grace period yourself. Railway does not load `.env.example` or the Compose file. See [image-only deployment and startup policy](../../docs/DEPLOYMENT.md#plan-an-image-only-deployment).
+
 ## Local builds
 
 ```sh
@@ -126,7 +139,7 @@ The complete remote package index is distinct from the installed-package invento
 
 Native `tlmgr dump-tlpdb --remote` output may start directly with `name 00texlive.config`, without a `location-url` preamble. Runtime capture adds the selected repository as a canonical preamble when absent; an existing conflicting preamble is rejected. Explicit imports preserve the original bytes and expected SHA-256, including headerless exports. Their descriptor supplies the administrator-asserted repository/year binding, which CI also verifies.
 
-The server can use this immutable runtime artifact after a cold start instead of downloading the index again. Its SHA-256 and snapshot binding are checked before resolution. A generated application policy without an explicit index inherits the verified runtime index when present. Existing runtime images without that artifact retain the remote-index behavior.
+The server can use this immutable runtime artifact after a cold start. It checks the SHA-256 and snapshot binding before resolution. A generated application policy without an explicit index inherits the verified runtime index when present. When no index is available, the default policy permits remote index resolution. Use `--require-pinned-index true` to prohibit it. To also block server archive downloads, set `--resource-archive-downloads false`.
 
 An administrator can import an existing trusted export into either bundle mode:
 

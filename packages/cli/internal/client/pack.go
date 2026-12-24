@@ -28,10 +28,7 @@ func (c *Client) CompileCaptured(
 	if !meta.Capabilities.IncrementalUpload || !meta.Capabilities.QueuedJobs {
 		return CompileOutput{}, &CapabilityError{Capability: "captured queued compilation"}
 	}
-	if err := validateResourceCapability(request, meta); err != nil {
-		return CompileOutput{}, err
-	}
-	if err := validateAuxiliaryCapability(request, meta); err != nil {
+	if err := ValidateCompileRequest(request, meta); err != nil {
 		return CompileOutput{}, err
 	}
 	request.RecordInputs = meta.Capabilities.DependencyInputs

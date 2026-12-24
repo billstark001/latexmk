@@ -191,8 +191,15 @@ func TestStrictClientAcquisitionRequiresArchiveUploadCapability(t *testing.T) {
 }
 
 func TestAutoResourceAcquisitionRecoversFromClientTransportFailure(t *testing.T) {
-	for _, mode := range []string{"auto", "client"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		noEgress   bool
+	}{
+		{"auto", "auto", false},
+		{"client", "client", false},
+		{"temporary-auto-no-egress", "auto", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			environment, data := resourceArchiveCommandFixture(t)
 			mirror := httptest.NewUnstartedServer(
 				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(data) }),
@@ -221,10 +228,25 @@ func TestAutoResourceAcquisitionRecoversFromClientTransportFailure(t *testing.T)
 			}))
 			defer server.Close()
 			connected, _ := client.New(server.URL, "", 0, false)
+			dir := filepath.Join(t.TempDir(), "persistent-cache")
 			opts := compileOptions{
 				projectRoot:   t.TempDir(),
 				engine:        "xelatex",
-				resourceCache: resourcecache.Settings{Directory: t.TempDir(), Acquisition: mode},
+				resourceCache: resourcecache.Settings{Directory: dir, Acquisition: tc.mode},
+			}
+			caps := protocol.Capabilities{ResourceEnvironments: true, ResourceArchiveUploads: true}
+			if tc.noEgress {
+				on := protocol.Availability{State: "enabled"}
+				caps.Resources = &protocol.ResourceAccess{
+					Environments:   on,
+					Preparation:    on,
+					ArchiveUploads: on,
+					ArchiveDownloads: protocol.Availability{
+						State: "disabled",
+						Code:  "resource_archive_downloads_disabled",
+					},
+				}
+				opts.resourceCache.Storage = "temporary"
 			}
 			var ready resources.Environment
 			var err error
@@ -233,9 +255,7 @@ func TestAutoResourceAcquisitionRecoversFromClientTransportFailure(t *testing.T)
 					context.Background(),
 					connected,
 					opts,
-					protocol.Metadata{
-						Capabilities: protocol.Capabilities{ResourceEnvironments: true, ResourceArchiveUploads: true},
-					},
+					protocol.Metadata{Capabilities: caps},
 					nil,
 					"default",
 					resources.ResolveRequest{Resources: environment.Resources},
@@ -243,7 +263,12 @@ func TestAutoResourceAcquisitionRecoversFromClientTransportFailure(t *testing.T)
 				)
 				return 0
 			})
-			if mode == "auto" {
+			if tc.noEgress {
+				if _, err := os.Stat(dir); !os.IsNotExist(err) {
+					t.Fatalf("temporary acquisition opened a persistent cache: %v", err)
+				}
+			}
+			if tc.mode == "auto" && !tc.noEgress {
 				if err != nil || !ready.Ready || prepares.Load() != 1 ||
 					!strings.Contains(stderr, "trying server preparation") {
 					t.Fatalf(
@@ -257,7 +282,7 @@ func TestAutoResourceAcquisitionRecoversFromClientTransportFailure(t *testing.T)
 			} else {
 				var failure *resources.AcquisitionError
 				if !errors.As(err, &failure) || failure.Code != "resource_upstream_tls" || prepares.Load() != 0 {
-					t.Fatalf("client mode suppressed transport failure: %#v %v", failure, err)
+					t.Fatalf("suppressed transport failure: %#v %v", failure, err)
 				}
 			}
 		})

@@ -29,7 +29,7 @@ import (
 )
 
 var (
-	version   = "0.5.2"
+	version   = "0.6.0"
 	commit    = "unknown"
 	buildDate = "unknown"
 )
@@ -88,6 +88,7 @@ type compileOptions struct {
 	detach              bool
 	watch               bool
 	realtime            bool
+	workspace           string
 	controlFiles        []string
 	watchInterval       time.Duration
 	watchDebounce       time.Duration
@@ -321,35 +322,7 @@ func runResolvedCompile(cwd string, cfg config.Resolved, opts compileOptions) in
 	prepCtx, prepCancel := context.WithTimeout(context.Background(), resourcePrepareTimeout(opts))
 	meta, prepErr := c.Metadata(prepCtx)
 	if prepErr == nil {
-		if needsResourceEnvironment(opts) && !meta.Capabilities.ResourceEnvironments {
-			prepErr = &client.CapabilityError{Capability: "resource environments"}
-		}
-		if meta.Capabilities.ResourceEnvironments {
-			var environment sharedresources.Environment
-			if needsResourceEnvironment(opts) {
-				environment, prepErr = prepareResourceEnvironment(prepCtx, c, opts, meta, capturedResources)
-			} else {
-				// Empty default environments bind an exact runtime without creating a lock
-				// in projects that have not opted into managed resources.
-				environment, prepErr = c.ResolveEnvironment(prepCtx, sharedresources.ResolveRequest{})
-				if prepErr == nil && !supportsEnvironmentEngine(environment, opts.engine) {
-					prepErr = fmt.Errorf(
-						"environment %q does not support engine %q",
-						environment.Baseline.ID,
-						opts.engine,
-					)
-				}
-				if prepErr == nil {
-					environment, prepErr = c.PrepareEnvironment(prepCtx, environment, nil)
-				}
-			}
-			if prepErr == nil {
-				request.EnvironmentDigest = environment.Digest
-				c.CacheEnvironment = environment.Digest
-				c.SetBaseline(environment.Baseline)
-				c.ResourceFiles, prepErr = environmentResourceFiles(environment, capturedResources)
-			}
-		}
+		prepErr = bindCompileEnvironment(prepCtx, c, opts, meta, capturedResources, &request)
 	}
 	prepCancel()
 	if prepErr != nil {
@@ -567,6 +540,13 @@ func compileArguments() *argv.Options[compileOptions] {
 	options := &argv.Options[compileOptions]{}
 	options.Value("resource-acquisition", func(o *compileOptions, v string) error {
 		o.resourceCache.Acquisition = v
+		return o.resourceCache.Validate()
+	})
+	options.Value("resource-cache-storage", func(o *compileOptions, v string) error {
+		if v == "" {
+			return errors.New("--resource-cache-storage requires persistent or temporary")
+		}
+		o.resourceCache.Storage = v
 		return o.resourceCache.Validate()
 	})
 	options.Value("resource-cache-dir", func(o *compileOptions, v string) error {
@@ -791,6 +771,13 @@ func compileArguments() *argv.Options[compileOptions] {
 	options.Bool("dry-run", func(o *compileOptions, v bool) error { o.dryRun = v; return nil })
 	options.Bool("detach", func(o *compileOptions, v bool) error { o.detach = v; return nil })
 	options.Bool("realtime", func(o *compileOptions, v bool) error { o.realtime = v; return nil })
+	options.Value("workspace", func(o *compileOptions, v string) error {
+		if v != "fresh" && v != "reuse" {
+			return errors.New("--workspace must be fresh or reuse")
+		}
+		o.workspace = v
+		return nil
+	})
 	options.Bool("watch", func(o *compileOptions, v bool) error { o.watch = v; return nil })
 	options.Value("watch-interval", func(o *compileOptions, v string) error {
 		d, err := time.ParseDuration(v)
@@ -826,6 +813,12 @@ func applyCompileArguments(changes *argv.Options[compileOptions], opts *compileO
 		opts.entry = positionals[0]
 	}
 	opts.watch = opts.watch || opts.realtime
+	if opts.workspace != "" && !opts.realtime {
+		return errors.New("--workspace requires --realtime")
+	}
+	if opts.workspace == "reuse" && opts.auxiliary.Server != "reuse" {
+		return errors.New("--workspace reuse requires --server-cache reuse")
+	}
 	if opts.timeout <= 0 {
 		return errors.New("timeout must be positive")
 	}
@@ -1000,12 +993,20 @@ func printManifest(opts compileOptions) int {
 
 type metadataOptions struct {
 	server               string
+	environment          string
 	timeout              time.Duration
 	insecure, jsonOutput bool
 }
 
 func metadataArguments() *argv.Options[metadataOptions] {
 	changes := &argv.Options[metadataOptions]{}
+	changes.Value("environment", func(o *metadataOptions, v string) error {
+		if !sharedresources.ValidID(v) {
+			return errors.New("--environment requires a registered baseline ID")
+		}
+		o.environment = v
+		return nil
+	})
 	changes.Value("server", func(o *metadataOptions, v string) error { o.server = v; return nil })
 	changes.Value(
 		"timeout",
@@ -1043,9 +1044,15 @@ func runMeta(args []string) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	if opts.environment != "" {
+		c.SetBaseline(sharedresources.Baseline{ID: opts.environment})
+	}
 	meta, err := c.Metadata(ctx)
 	if err != nil {
 		return fail(err)
+	}
+	if opts.environment != "" && meta.Capabilities.Baseline == "" {
+		return fail(&client.CapabilityError{Capability: "baseline-specific metadata"})
 	}
 	if jsonOutput {
 		_ = json.NewEncoder(os.Stdout).Encode(meta)
@@ -1066,6 +1073,22 @@ func printMetadata(meta protocol.Metadata) {
 		meta.Database,
 		strings.Join(meta.Capabilities.Engines, ", "),
 	)
+	caps := meta.Capabilities
+	if caps.Baseline != "" {
+		terminalPrintln("baseline:", caps.Baseline)
+	}
+	if caps.Admission != nil {
+		terminalPrintln("admission:", caps.Admission.State)
+	}
+	if access := caps.Resources; access != nil {
+		terminalPrintf("resources: %s (preparation=%s, uploads=%s, downloads=%s, index=%s)\n",
+			access.Policy.Mode, access.Preparation.State, access.ArchiveUploads.State, access.ArchiveDownloads.State,
+			access.PackageIndex.State)
+	}
+	if reuse := caps.Reuse; reuse != nil {
+		terminalPrintf("realtime: %s, portable reuse: %s, checkpoints: %s\n",
+			reuse.Realtime.State, reuse.Portable.State, reuse.Checkpoint.State)
+	}
 	names := make([]string, 0, len(meta.Toolchain))
 	for name := range meta.Toolchain {
 		names = append(names, name)
@@ -1424,7 +1447,7 @@ Usage:
   latexmk compile [options] [main.tex]
   latexmk watch [options] [main.tex]
   latexmk [latex-compatible-options] [main.tex]
-  latexmk meta [--json]
+  latexmk meta [--environment ID] [--json]
   latexmk doctor
   latexmk init [--server URL]
   latexmk clean [main.tex]
@@ -1463,6 +1486,7 @@ Compile options:
   --local-cache MODE           none, cache, or output (legacy JSON preserves output)
   --resource-cache-dir DIR     Absolute user-level package archive cache directory
   --resource-acquisition MODE  auto (default), client or server package acquisition
+  --resource-cache-storage MODE  persistent (default) or temporary client archive storage
   --resource-cache-bytes N     Package archive cache budget in bytes (default 536870912)
   --manifest FILE              Read project-relative paths/globs, one per line
   --include-file PATTERN       Add project-relative paths/globs (repeatable)
@@ -1487,6 +1511,7 @@ Compile options:
   --dry-run                    Print the upload manifest without contacting the server
   --detach                     Return after creating an immutable queued job
   --realtime                   Watch with revisioned sessions and atomic PDF bundles
+  --workspace MODE             Realtime fresh or reuse (checkpoint, requires --server-cache reuse)
   --watch                      Ordinary jobs after changes; prefer --realtime
   --watch-interval 500ms       Refresh selection and poll selected files
   --watch-debounce 500ms       Wait for rapid edits to settle before compiling

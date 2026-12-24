@@ -24,7 +24,7 @@ import (
 )
 
 var (
-	version   = "0.5.2"
+	version   = "0.6.0"
 	commit    = "unknown"
 	buildDate = "unknown"
 )
@@ -101,7 +101,7 @@ func main() {
 	apiServer := httpapi.New(cfg, meta, runner, authManager, db, projects, queue, environments, logger)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
-		BaseContext:       func(net.Listener) context.Context { return signalCtx },
+		BaseContext:       func(net.Listener) context.Context { return workerCtx },
 		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -137,17 +137,36 @@ func main() {
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer shutdownCancel()
-	shutdownErr := httpServer.Shutdown(shutdownCtx)
+	// Reserve a bounded portion of the total shutdown budget for recording
+	// cancellations, interrupting streams and closing workers. SIGTERM must
+	// not cancel HTTP requests or stop the scheduler at the start of drain.
+	deadline, _ := shutdownCtx.Deadline()
+	drainUntil := deadline.Add(-min(2*time.Second, cfg.ShutdownTimeout/5))
+	queue.BeginDrain(drainUntil)
+	logger.Info("draining accepted work", "deadline", drainUntil)
+	timer := time.NewTimer(time.Until(drainUntil))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-shutdownCtx.Done():
+	}
+	// Interrupt compiler processes and request contexts at the cutoff even
+	// if a database operation is still holding the queue's admission lock.
+	// Durable cancellation has its own deadline and survives this signal.
 	stopWorkers()
-	waitErr := queue.Wait(shutdownCtx)
-	if shutdownErr != nil {
-		logger.Error("graceful HTTP shutdown failed", "error", shutdownErr)
+	done := make(chan error, 1)
+	go func() {
+		cancelErr := queue.CancelRemaining(shutdownCtx)
+		done <- errors.Join(cancelErr, httpServer.Shutdown(shutdownCtx), queue.Wait(shutdownCtx))
+	}()
+	select {
+	case err = <-done:
+	case <-shutdownCtx.Done():
+		err = shutdownCtx.Err()
 	}
-	if waitErr != nil {
-		logger.Error("compile workers did not stop before the shutdown deadline", "error", waitErr)
-	}
-	if shutdownErr != nil || waitErr != nil {
+	if err != nil {
 		_ = httpServer.Close()
+		logger.Error("server shutdown failed", "error", err)
 		os.Exit(1)
 	}
 	logger.Info("server stopped")

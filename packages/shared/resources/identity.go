@@ -80,6 +80,9 @@ func checkResourceNamespace(name string) error {
 
 func NormalizeRequest(request ResolveRequest) (ResolveRequest, error) {
 	var err error
+	if request.Digest != "" && !ValidDigest(request.Digest) {
+		return request, errors.New("invalid environment digest")
+	}
 	if request.Baseline != "" && !ValidID(request.Baseline) {
 		return request, errors.New("invalid baseline ID")
 	}

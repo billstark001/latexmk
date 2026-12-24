@@ -23,6 +23,7 @@ type Settings struct {
 	Directory   string `json:"directory,omitempty"`
 	MaxBytes    int64  `json:"maxBytes,omitempty"`
 	Acquisition string `json:"acquisition,omitempty"`
+	Storage     string `json:"storage,omitempty"`
 }
 
 func (s Settings) Validate() error {
@@ -32,12 +33,24 @@ func (s Settings) Validate() error {
 	if s.Directory != "" && !filepath.IsAbs(s.Directory) {
 		return errors.New("resource cache directory must be absolute")
 	}
+	switch s.Storage {
+	case "", "persistent", "temporary":
+	default:
+		return errors.New("resourceCache.storage must be persistent or temporary")
+	}
 	switch s.Acquisition {
 	case "", "auto", "client", "server":
 		return nil
 	default:
 		return errors.New("resourceCache.acquisition must be auto, client or server")
 	}
+}
+
+func (s Settings) limit() int64 {
+	if s.MaxBytes == 0 {
+		return DefaultMaxBytes
+	}
+	return s.MaxBytes
 }
 
 // Directory resolves existing ancestors without creating a cache. A cache may
@@ -119,12 +132,41 @@ type Cache struct {
 }
 
 type Archive struct {
-	File *os.File
-	Size int64
-	lock *safefs.FileLock
+	File    *os.File
+	Size    int64
+	release func() error
 }
 
-func (a *Archive) Close() error { return errors.Join(a.File.Close(), a.lock.Close()) }
+func (a *Archive) Close() error { return errors.Join(a.File.Close(), a.release()) }
+
+// AcquireTemporary streams each mirror attempt to a private file. Only a
+// verified archive survives until Close, without a shared cache or locks.
+func (s Settings) AcquireTemporary(ctx context.Context, options resources.ArchiveFetchOptions) (*Archive, error) {
+	if err := s.Validate(); err != nil {
+		return nil, err
+	}
+	options.MaxBytes = min(options.MaxBytes, s.limit())
+	var archive *Archive
+	result, err := resources.FetchArchive(ctx, options, func(write func(io.Writer) error) error {
+		file, err := os.CreateTemp("", "latexmk-archive-*.tar.xz")
+		if err != nil {
+			return err
+		}
+		archive = &Archive{File: file, release: func() error { return os.Remove(file.Name()) }}
+		if err := write(file); err != nil {
+			return errors.Join(err, archive.Close())
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return errors.Join(err, archive.Close())
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	archive.Size = result.Bytes
+	return archive, nil
+}
 
 func Open(settings Settings) (*Cache, error) {
 	if err := settings.Validate(); err != nil {
@@ -133,13 +175,6 @@ func Open(settings Settings) (*Cache, error) {
 	directory, err := Directory(settings.Directory, "")
 	if err != nil {
 		return nil, err
-	}
-	limit := settings.MaxBytes
-	if limit == 0 {
-		limit = DefaultMaxBytes
-	}
-	if limit < 1 || limit > 1<<40 {
-		return nil, errors.New("resource cache maxBytes must be between 1 and 1099511627776")
 	}
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return nil, err
@@ -154,7 +189,7 @@ func Open(settings Settings) (*Cache, error) {
 			return nil, err
 		}
 	}
-	return &Cache{directory: directory, maxBytes: limit, root: root}, nil
+	return &Cache{directory: directory, maxBytes: settings.limit(), root: root}, nil
 }
 
 func (c *Cache) Close() error { return c.root.Close() }
@@ -206,7 +241,7 @@ func (c *Cache) Acquire(ctx context.Context, options resources.ArchiveFetchOptio
 	if file, size, readErr := c.verified(ctx, name, checksum, options.MaxBytes); readErr == nil {
 		now := time.Now()
 		_ = c.root.Chtimes(name, now, now)
-		return &Archive{File: file, Size: size, lock: lock}, nil
+		return &Archive{File: file, Size: size, release: lock.Close}, nil
 	} else if !errors.Is(readErr, os.ErrNotExist) {
 		if !errors.Is(readErr, errCorrupt) {
 			return nil, readErr
@@ -254,7 +289,7 @@ func (c *Cache) Acquire(ctx context.Context, options resources.ArchiveFetchOptio
 	if err != nil {
 		return nil, err
 	}
-	return &Archive{File: file, Size: size, lock: lock}, nil
+	return &Archive{File: file, Size: size, release: lock.Close}, nil
 }
 
 var errCorrupt = errors.New("cached archive does not match its locked identity")

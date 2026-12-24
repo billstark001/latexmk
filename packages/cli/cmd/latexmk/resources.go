@@ -22,6 +22,7 @@ type resourceOperation uint8
 
 const (
 	resourcePrepare resourceOperation = iota
+	resourceCompile
 	resourceRefreshLock
 )
 
@@ -42,23 +43,66 @@ func resourcePlanKey(opts compileOptions) string {
 	return "default"
 }
 
-func prepareResourceEnvironment(
+// Unmanaged projects can use the deployment default even when the operator
+// does not permit creating an implicit empty environment.
+func bindDefaultEnvironment(meta protocol.Metadata) bool {
+	access := meta.Capabilities.Resources
+	return meta.Capabilities.ResourceEnvironments && (access == nil || access.Preparation.State == "enabled")
+}
+
+// Bind the exact runtime inventory and query only if the controller report
+// describes another baseline. A selected response must identify that runtime.
+func selectRuntime(
+	ctx context.Context,
+	c *client.Client,
+	meta protocol.Metadata,
+	baseline shared.Baseline,
+) (protocol.Metadata, error) {
+	c.SetBaseline(baseline)
+	if meta.Capabilities.Baseline == "" || meta.Capabilities.Baseline == baseline.ID {
+		return meta, nil
+	}
+	selected, err := c.Metadata(ctx)
+	if err == nil && selected.Capabilities.Baseline == "" {
+		return selected, &client.CapabilityError{Capability: "baseline-specific metadata"}
+	}
+	return selected, err
+}
+
+func validateBuild(c *client.Client, opts compileOptions, req protocol.CompileRequest, meta protocol.Metadata) error {
+	if opts.realtime {
+		return c.ValidateRealtimeRequest(req, opts.realtimeWorkspace(), meta)
+	}
+	return client.ValidateCompileRequest(req, meta)
+}
+
+func bindCompileEnvironment(
 	ctx context.Context,
 	c *client.Client,
 	opts compileOptions,
 	meta protocol.Metadata,
 	captured *cliresources.Captured,
-) (shared.Environment, error) {
-	return resolveResourceEnvironment(
-		ctx,
-		c,
-		opts,
-		meta,
-		captured,
-		resourcePlanKey(opts),
+	request *protocol.CompileRequest,
+) error {
+	if admission := meta.Capabilities.Admission; admission != nil {
+		if err := admission.Err(); err != nil {
+			return err
+		}
+	}
+	if !needsResourceEnvironment(opts) && !bindDefaultEnvironment(meta) {
+		return validateBuild(c, opts, *request, meta)
+	}
+	environment, err := resolveResourceEnvironment(ctx, c, opts, meta, captured, resourcePlanKey(opts),
 		shared.ResolveRequest{Baseline: opts.environment, Resources: captured.Resources, Requires: opts.requires},
-		resourcePrepare,
-	)
+		resourceCompile)
+	if err != nil {
+		return err
+	}
+	request.EnvironmentDigest = environment.Digest
+	c.CacheEnvironment = environment.Digest
+	c.SetBaseline(environment.Baseline)
+	c.ResourceFiles, err = environmentResourceFiles(environment, captured)
+	return err
 }
 
 // resolveResourceEnvironment freezes the resolver's result before any build.
@@ -81,6 +125,12 @@ func resolveResourceEnvironment(
 		preparationClient.HTTP = &httpClient
 	}
 	c = &preparationClient
+	access := meta.Capabilities.Resources
+	if access != nil {
+		if err := access.Environments.Err(); err != nil {
+			return environment, err
+		}
+	}
 	if !meta.Capabilities.ResourceEnvironments {
 		return environment, &client.CapabilityError{Capability: "resource environments"}
 	}
@@ -92,20 +142,33 @@ func resolveResourceEnvironment(
 	if err != nil {
 		return environment, err
 	}
-	lock, err := cliresources.LoadLock(opts.projectRoot, opts.resourceOptions.LockFile)
-	if err != nil {
-		return environment, err
+	// An implicit empty environment pins the selected runtime for a build
+	// without creating a lock in an unmanaged project.
+	useLock := operation != resourceCompile || needsResourceEnvironment(opts)
+	var locked shared.LockedPlan
+	matching := false
+	if useLock {
+		lock, err := cliresources.LoadLock(opts.projectRoot, opts.resourceOptions.LockFile)
+		if err != nil {
+			return environment, err
+		}
+		locked, matching = lock.Plans[planKey]
+		matching = matching && locked.SpecDigest == specDigest && operation != resourceRefreshLock
+		if opts.resourceOptions.LockMode == "frozen" && operation != resourceRefreshLock && !matching {
+			return environment, fmt.Errorf(
+				"resource lock plan %q is missing or stale; run latexmk resources lock",
+				planKey,
+			)
+		}
 	}
-	locked, found := lock.Plans[planKey]
-	matching := found && locked.SpecDigest == specDigest && operation != resourceRefreshLock
-	if opts.resourceOptions.LockMode == "frozen" && operation != resourceRefreshLock && !matching {
-		return environment, fmt.Errorf("resource lock plan %q is missing or stale; run latexmk resources lock", planKey)
-	}
-	// Re-resolve a matching plan against its concrete baseline after eviction or
-	// restart. The fingerprint above still describes the caller's original request.
+	// Add the strict existing-environment selector only after hashing the
+	// declarative request. Preparing deployments can rebuild an evicted lock.
 	resolveRequest := normalized
 	if matching {
 		resolveRequest.Baseline = locked.Environment.Baseline.ID
+		if access != nil && access.Policy.Mode == "existing" {
+			resolveRequest.Digest = locked.Environment.Digest
+		}
 	}
 	environment, err = c.ResolveEnvironment(ctx, resolveRequest)
 	if err != nil {
@@ -118,13 +181,26 @@ func resolveResourceEnvironment(
 	}
 
 	if !supportsEnvironmentEngine(environment, opts.engine) {
-		return environment, fmt.Errorf(
-			"environment %q does not support engine %q",
-			environment.Baseline.ID,
-			opts.engine,
-		)
+		return environment, &protocol.Availability{State: "disabled", Code: "engine_disabled",
+			Message: fmt.Sprintf("environment %q does not support engine %q", environment.Baseline.ID, opts.engine)}
 	}
-	if operation == resourcePrepare {
+	if operation == resourceCompile {
+		meta, err = selectRuntime(ctx, c, meta, environment.Baseline)
+		if err != nil {
+			return environment, err
+		}
+		req := requestFromOptions(opts)
+		req.EnvironmentDigest = environment.Digest
+		if err := validateBuild(c, opts, req, meta); err != nil {
+			return environment, err
+		}
+	}
+	if operation != resourceRefreshLock {
+		if access := meta.Capabilities.Resources; access != nil && !environment.Ready {
+			if err := access.Preparation.Err(); err != nil {
+				return environment, err
+			}
+		}
 		if err := preparePackageArchives(ctx, c, opts, meta, environment); err != nil {
 			return environment, err
 		}
@@ -137,7 +213,7 @@ func resolveResourceEnvironment(
 			return environment, err
 		}
 	}
-	if !matching {
+	if useLock && !matching {
 		plan := shared.LockedPlan{SpecDigest: specDigest, Environment: environment}
 		if err := cliresources.SavePlan(opts.projectRoot, opts.resourceOptions.LockFile, planKey, plan); err != nil {
 			return environment, err

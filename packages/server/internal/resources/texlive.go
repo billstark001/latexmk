@@ -501,15 +501,13 @@ func validateTeXLiveYear(ctx context.Context, year int, home, tree string) error
 // preparePackages installs only SHA-512 verified, locked run archives. Installing
 // local files prevents a changed repository from silently replacing locked bytes.
 // The caller owns the staging tree and removes it if this function fails.
-func preparePackages(
+func (m *Manager) preparePackages(
 	ctx context.Context,
 	baseline sharedresources.Baseline,
 	pkgs []sharedresources.Package,
-	archiveDir, tree string,
-	maxBytes int64,
-	maxFiles int,
-	policy *sharedresources.SourcePolicy,
+	tree string,
 ) error {
+	maxBytes, maxFiles := m.cfg.MaxResourceBytes, m.cfg.MaxResourceFiles
 	if len(pkgs) == 0 {
 		return nil
 	}
@@ -543,14 +541,12 @@ func preparePackages(
 		if !texlivePackageName.MatchString(pkg.Name) || pkg.Revision <= 0 || !validArchiveChecksum(pkg.Checksum) {
 			return errors.New("invalid locked TeX Live package")
 		}
-		archive, size, err := cachedPackageArchive(
+		archive, size, err := m.cachedPackageArchive(
 			ctx,
-			archiveDir,
 			baseline.Repository,
 			pkg,
 			maxBytes-downloaded,
 			client,
-			policy,
 		)
 		if err != nil {
 			return err
@@ -638,14 +634,14 @@ func acquirePackageArchive(ctx context.Context, directory, checksum string) (fun
 
 // Archives and prepared trees have independent identities and lifecycles. A
 // failed tree can retain verified archive bytes for another environment to use.
-func cachedPackageArchive(
+func (m *Manager) cachedPackageArchive(
 	ctx context.Context,
-	directory, repository string,
+	repository string,
 	pkg sharedresources.Package,
 	limit int64,
 	client *http.Client,
-	policy *sharedresources.SourcePolicy,
 ) (path string, size int64, err error) {
+	directory := filepath.Join(m.dir, "archives")
 	cacheHit := false
 	var result sharedresources.ArchiveFetchResult
 	defer func() { logArchiveAcquisition(ctx, pkg, cacheHit, result, err) }()
@@ -702,8 +698,13 @@ func cachedPackageArchive(
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return "", 0, sharedresources.AsAcquisitionError(err, "resource_storage_failed", "archive-cache", "open", pkg)
 	}
+	// Disabling egress does not invalidate a verified upload or previous download.
+	downloads := m.cfg.ResourceAccess(true).ArchiveDownloads
+	if err := downloads.Err(); err != nil {
+		return "", 0, sharedresources.AsAcquisitionError(err, downloads.Code, "archive-fetch", "cache_miss", pkg)
+	}
 	result, err = sharedresources.FetchArchive(ctx, sharedresources.ArchiveFetchOptions{
-		Client: client, Repository: repository, Package: pkg, Policy: policy, MaxBytes: limit,
+		Client: client, Repository: repository, Package: pkg, Policy: m.cfg.ResourceSourcePolicy, MaxBytes: limit,
 	}, func(write func(io.Writer) error) error {
 		pending, err := root.Stage(name, limit, write)
 		if err != nil {

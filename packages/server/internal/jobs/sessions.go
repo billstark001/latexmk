@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/billstark001/latexmk/packages/server/internal/compile"
 	"github.com/billstark001/latexmk/packages/server/internal/project"
 	"github.com/billstark001/latexmk/packages/server/internal/resources"
 	"github.com/billstark001/latexmk/packages/server/internal/sandbox"
@@ -63,14 +64,18 @@ func (m *Manager) CreateSession(
 	if err := validateIdempotencyKey(req.IdempotencyKey); err != nil {
 		return protocol.Session{}, err
 	}
-	if m.cfg.MaxRealtimeSessions <= 0 {
-		return protocol.Session{}, errors.New("realtime sessions are disabled")
+	if err := m.cfg.Reuse().Realtime.Err(); err != nil {
+		return protocol.Session{}, err
 	}
 	if !project.ValidProjectID(req.ProjectID) {
 		return protocol.Session{}, errors.New("invalid project ID")
 	}
 	if req.Workspace != "fresh" && req.Workspace != "reuse" {
-		return protocol.Session{}, errors.New("workspace must be fresh or reuse")
+		return protocol.Session{}, &protocol.Availability{
+			State:   "unsupported",
+			Code:    "workspace_unsupported",
+			Message: "workspace must be fresh or reuse",
+		}
 	}
 	environment, err := m.pinEnvironment(ownerID, req.Request.EnvironmentDigest)
 	if err != nil {
@@ -86,21 +91,26 @@ func (m *Manager) CreateSession(
 	if environment != nil {
 		runnerConfig = environment.RunnerConfig(m.cfg)
 	}
-	if req.Workspace == "reuse" &&
-		(runnerConfig.RunnerImage == "" || req.Request.Auxiliary.Server != "reuse" || m.cfg.MaxCompileCacheBytes <= 0) {
-		return protocol.Session{}, errors.New("workspace reuse requires an isolated runner and auxiliary.server=reuse")
+	if req.Workspace == "reuse" {
+		if err := runnerConfig.Reuse().Checkpoint.Err(); err != nil {
+			return protocol.Session{}, err
+		}
+		if req.Request.Auxiliary.Server != "reuse" {
+			return protocol.Session{}, &protocol.Availability{State: "unsupported", Code: "checkpoint_requires_reuse",
+				Message: "workspace reuse requires auxiliary.server=reuse"}
+		}
 	}
-	if err := m.ValidateRequest(ownerID, req.Request); err != nil {
+	if err := compile.ValidateRequest(runnerConfig, req.Request); err != nil {
 		return protocol.Session{}, err
-	}
-	if runnerConfig.RunnerImage != "" && req.Request.ShellEscape {
-		return protocol.Session{}, errors.New("isolated realtime workspaces do not allow shell escape")
 	}
 	if err := ctx.Err(); err != nil {
 		return protocol.Session{}, err
 	}
 	m.admissionMu.Lock()
 	defer m.admissionMu.Unlock()
+	if err := m.Admission().Err(); err != nil {
+		return protocol.Session{}, err
+	}
 	m.expireSessionsLocked(ctx)
 	for _, s := range m.sessions {
 		if s.ownerID != ownerID || s.creationKey != req.IdempotencyKey {
@@ -172,12 +182,18 @@ func (m *Manager) GetSession(ctx context.Context, ownerID, id string) (protocol.
 func (m *Manager) RenewSession(ctx context.Context, ownerID, id string) (protocol.Session, error) {
 	m.admissionMu.Lock()
 	defer m.admissionMu.Unlock()
+	if m.drainExpired() {
+		return protocol.Session{}, m.Admission().Err()
+	}
 	m.expireSessionsLocked(ctx)
 	s, err := m.sessionLocked(ownerID, id)
 	if err != nil {
 		return protocol.Session{}, err
 	}
 	s.state.ExpiresAt = time.Now().UTC().Add(m.cfg.RealtimeSessionTTL)
+	if deadline := m.drainDeadline.Load(); deadline != nil && s.state.ExpiresAt.After(*deadline) {
+		s.state.ExpiresAt = *deadline
+	}
 	return s.state, nil
 }
 
@@ -192,6 +208,10 @@ func (m *Manager) SubmitRevision(
 		return protocol.Job{}, err
 	}
 	m.admissionMu.Lock()
+	if err := m.Admission().Err(); err != nil {
+		m.admissionMu.Unlock()
+		return protocol.Job{}, err
+	}
 	s, err := m.sessionLocked(ownerID, id)
 	if err != nil {
 		m.admissionMu.Unlock()
@@ -436,8 +456,12 @@ func (m *Manager) CloseSession(ctx context.Context, ownerID, id string) error {
 }
 
 func (m *Manager) closeSessionLocked(ctx context.Context, s *liveSession) error {
+	reason := "session closed"
+	if m.drainExpired() {
+		reason = drainMessage
+	}
 	if s.state.PendingJobID != "" {
-		if err := m.cancel(ctx, s.state.PendingJobID, "session closed"); err != nil {
+		if err := m.cancel(ctx, s.state.PendingJobID, reason); err != nil {
 			return err
 		}
 	}
@@ -451,7 +475,7 @@ func (m *Manager) closeSessionLocked(ctx context.Context, s *liveSession) error 
 			return err
 		}
 		now := time.Now().UTC()
-		rec.Job.Status, rec.Job.Error, rec.Job.FinishedAt = "cancelled", "session closed", &now
+		rec.Job.Status, rec.Job.Error, rec.Job.FinishedAt = "cancelled", reason, &now
 		if _, err := m.transition(ctx, rec, "running"); err != nil {
 			return err
 		}
