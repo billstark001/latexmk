@@ -32,7 +32,10 @@ function Test-Installer([string] $Name, [scriptblock] $Action) {
     }
     [IO.File]::WriteAllText($fixture.Local, 'local CLI')
     $saved = @{}
-    foreach ($key in @('OS', 'PROCESSOR_ARCHITECTURE', 'PROCESSOR_ARCHITEW6432', 'PATH', 'LATEXMK_CLI', 'LATEXMK_TEST_KEEP', 'LOCALAPPDATA')) {
+    foreach ($key in @(
+        'OS', 'PROCESSOR_ARCHITECTURE', 'PROCESSOR_ARCHITEW6432', 'PATH', 'LATEXMK_CLI', 'LATEXMK_TEST_KEEP',
+        'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'LATEXMK_CLI_RESOURCE_CACHE_DIR', 'ZONEINFO', 'GOROOT'
+    )) {
         $saved[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
     }
     $env:OS = 'Windows_NT'
@@ -270,6 +273,47 @@ if ($Binary) {
         try {
             Assert-True ($process.ExitCode -eq 0) 'Installed exe could not run through PATH and LATEXMK_CLI'
         } finally { $process.Dispose() }
+    }
+
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        Test-Installer 'standalone exe resolves IANA zones and supports projects on another drive' {
+            param($f)
+            Invoke-LatexmkInstall -Local $Binary -Prefix $f.Prefix -Rc $f.Rc
+            $command = Join-Path $f.Prefix 'bin/latexmk.exe'
+            $env:ZONEINFO = $null
+            $env:GOROOT = $f.Root
+            $env:XDG_CONFIG_HOME = $f.Root
+            $env:LATEXMK_CLI_RESOURCE_CACHE_DIR = $null
+
+            $project = Join-Path $f.Root 'paper'
+            [void] [IO.Directory]::CreateDirectory($project)
+            [IO.File]::WriteAllText((Join-Path $project 'main.tex'), '\relax')
+            [IO.File]::WriteAllText((Join-Path $project '.latexmk.json'), '{"targets":{"paper":{"entry":"main.tex"}}}')
+            Push-Location -LiteralPath $project
+            try {
+                $offset = & $command name render --name-timezone Asia/Shanghai --template '{datetime:go:-0700}' --target paper
+                Assert-True ($LASTEXITCODE -eq 0 -and $offset -ceq '+0800') "Unexpected Shanghai offset: $offset"
+
+                # Give the default cache a separate drive, even on single-volume runners.
+                $used = [Environment]::GetLogicalDrives()
+                $drive = 90..68 | ForEach-Object { "$([char]$_):" } |
+                    Where-Object { "$_\" -notin $used } | Select-Object -First 1
+                Assert-True $drive 'No free drive letter for the cross-drive cache'
+                subst.exe $drive $f.Root
+                Assert-True ($LASTEXITCODE -eq 0) "Could not map $drive"
+                try {
+                    $env:LOCALAPPDATA = "$drive\cache"
+                    $manifest = & $command files --json --target paper | ConvertFrom-Json
+                    Assert-True ($LASTEXITCODE -eq 0 -and $manifest.resolved -and $manifest.entry -ceq 'main.tex') 'Cross-drive selection failed'
+                    $info = & $command cache resources info --json | ConvertFrom-Json
+                    $expected = "$drive\cache\latexmk\resources\v1"
+                    Assert-True ($LASTEXITCODE -eq 0 -and $info.data.directory -eq $expected) "Expected cache at $expected"
+                } finally {
+                    subst.exe $drive /D
+                    Assert-True ($LASTEXITCODE -eq 0) "Could not remove the mapping for $drive"
+                }
+            } finally { Pop-Location }
+        }
     }
 }
 

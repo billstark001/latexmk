@@ -62,16 +62,27 @@ func Directory(name, project string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		rel, err := filepath.Rel(canonical, root)
-		if err != nil {
+		if err := checkProjectOutsideCache(canonical, root); err != nil {
 			return "", err
-		}
-		if rel == "." ||
-			(rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)) {
-			return "", errors.New("resource cache directory cannot equal or contain the project root")
 		}
 	}
 	return canonical, nil
+}
+
+// Compare canonical paths so that links are resolved before the volume check.
+func checkProjectOutsideCache(cache, project string) error {
+	// Windows cannot express a relative path across drives or UNC shares.
+	if !strings.EqualFold(filepath.VolumeName(cache), filepath.VolumeName(project)) {
+		return nil
+	}
+	rel, err := filepath.Rel(cache, project)
+	if err != nil {
+		return err
+	}
+	if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return errors.New("resource cache directory cannot equal or contain the project root")
+	}
+	return nil
 }
 
 func canonicalPath(name string) (string, error) {

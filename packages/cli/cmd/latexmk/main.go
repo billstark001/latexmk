@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata" // Standalone builds need IANA zones even without a system database or Go installation.
 
 	"github.com/urfave/cli/v3"
 

@@ -98,4 +98,4 @@ pwsh -NoProfile -File scripts/install-cli.test.ps1 -Binary packages/cli/dist/lat
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-cli.test.ps1 -Binary packages/cli/dist/latexmk.exe
 ```
 
-Installer logic can be exercised with PowerShell 7 on macOS/Linux; Windows-specific filesystem behavior and native exe execution require Windows. The CLI's package build chooses `dist/latexmk.exe` on Windows and `dist/latexmk` elsewhere. Server/Docker workflows remain Linux-based.
+PowerShell 7 can exercise installer logic on macOS and Linux. On Windows the installed exe also renders an IANA time zone with no external zone database and selects files with the default archive cache on a separate drive. The test assigns a temporary drive letter with `subst.exe` and removes the mapping on exit. The CLI's package build chooses `dist/latexmk.exe` on Windows and `dist/latexmk` elsewhere. Server/Docker workflows remain Linux-based.

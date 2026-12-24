@@ -30,6 +30,8 @@ Supported `LATEXMK_*` settings and variables explicitly named by a value source 
 
 The CLI stores public TeX Live archives outside the project using the OS user cache: `~/Library/Caches/latexmk/resources/v1` on macOS, `$XDG_CACHE_HOME/latexmk/resources/v1` (normally `~/.cache/...`) on Linux, and `%LocalAppData%\\latexmk\\resources\\v1` on Windows. Its initial published-archive budget is 512 MiB. No local TeX installation is required.
 
+On Windows the project and the cache can be on different drives or UNC shares. A project on `D:` can use the default cache on `C:` without a `--resource-cache-dir` override. A custom cache inside a project is excluded from uploads. The cache cannot be the project root or an ancestor of it.
+
 Set machine preferences in user JSON:
 
 ```json

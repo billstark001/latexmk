@@ -22,6 +22,15 @@ All notable changes to latexmk are documented in this file. Entries follow the c
 
 ## [Unreleased]
 
+### Changed
+
+- Log each isolated compile attempt's transport, execution, validation and cleanup timings. Skip the extra forced container removal after a successful attached Docker run.
+
+### Fixed
+
+- Bundle IANA time zone data in the standalone CLI so naming templates work on Windows without a Go installation or `ZONEINFO`.
+- Allow Windows projects and the CLI resource cache to use different drives or UNC shares. Keep the configured cache location and exclude in-project caches from uploads.
+
 ## [0.5.1] - 2026-11-26
 
 ### Added
